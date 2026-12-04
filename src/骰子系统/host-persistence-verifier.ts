@@ -68,6 +68,16 @@ const sameJsonValue = (left: unknown, right: unknown): boolean => {
   return true;
 };
 
+// 只处理消息顶层的宿主默认值。表帧、正文、候选回复及其内部的同名字段仍须逐值一致。
+const normalizeHostFloor = (message: HostContext, index: number): HostContext => {
+  const floor = { ...message };
+  if (floor.is_user === false) delete floor.is_user;
+  if (floor.is_system === false) delete floor.is_system;
+  const id = floor.message_id;
+  if (id == null || id === '' || id === index || id === String(index)) delete floor.message_id;
+  return floor;
+};
+
 const detectTauriTavernHost = (override?: boolean): boolean => {
   if (typeof override === 'boolean') return override;
   try {
@@ -139,6 +149,7 @@ export const verifyHostChatPersistence = async ({
     if (!Array.isArray(capturedMessages) || capturedMessages.some(message => !isRecord(message))) {
       throw new Error('当前聊天消息格式无效');
     }
+    const normalizedMessages = capturedMessages.map(normalizeHostFloor);
     const isTauriTavern = detectTauriTavernHost(isTauriTavernHost);
 
     const assertCaptured = (): void => {
@@ -158,7 +169,13 @@ export const verifyHostChatPersistence = async ({
           throw new Error('回读期间角色身份已变化');
         }
       }
-      if (JSON.stringify(current.chat) !== json) throw new Error('回读期间聊天内容已变化');
+      const liveJson = JSON.stringify(current.chat);
+      if (liveJson !== json) {
+        const live = JSON.parse(liveJson) as unknown[];
+        if (!live.every(isRecord) || !sameJsonValue(normalizedMessages, live.map(normalizeHostFloor))) {
+          throw new Error('回读期间聊天内容已变化');
+        }
+      }
     };
 
     const request = fetchImpl || (typeof fetch === 'function' ? fetch : undefined);
@@ -206,7 +223,7 @@ export const verifyHostChatPersistence = async ({
             (isRecord(payload[0]) && Object.prototype.hasOwnProperty.call(payload[0], 'chat_metadata')));
         const messages = !isGroup || hasGroupHeader ? payload.slice(1) : payload;
         if (messages.some(message => !isRecord(message))) throw new Error('宿主聊天回读包含无效消息');
-        if (sameJsonValue(capturedMessages, messages)) {
+        if (sameJsonValue(normalizedMessages, messages.map(normalizeHostFloor))) {
           assertCaptured();
           return;
         }

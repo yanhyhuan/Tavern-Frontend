@@ -19,13 +19,19 @@ function visit(node) {
   ts.forEachChild(node, visit);
 }
 visit(ast);
-const helperPath = path.join(root, 'src/骰子系统/crud-write-guard.ts');
-const helper = new Module(helperPath, module);
-helper._compile(ts.transpileModule(fs.readFileSync(helperPath, 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText, helperPath);
+const loadHelper = name => {
+  const file = path.join(root, 'src/骰子系统', name);
+  const helper = new Module(file, module);
+  helper._compile(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, file);
+  return helper;
+};
+const helper = loadHelper('crud-write-guard.ts');
+const tableAccess = loadHelper('database-table-access.ts');
 
 const names = [
+  'getDatabaseWriteEpoch', 'getWriteChat', 'getHostSwipeState', 'recoverSwipeView', 'captureTableView', 'guardTableDialog', 'assertDatabaseTableWritable',
   'readRuntimeTableData', 'hasRuntimeTableReadApi', 'assertRuntimeCrudApi', 'getSheetRows', 'getSheetHeaders',
   'sameRow', 'sameHeaders', 'getCrudChangedColumns', 'applyExistingRowCellPatchesViaCrud',
   'findDeletionIndicesForCrud', 'assertAppendOnlyRows', 'findRuntimeSheetEntryForCrud',
@@ -54,6 +60,7 @@ function harness(options = {}) {
   const logs = [];
   const stats = { replays: 0, hostVerifications: 0 };
   const context = { version: 1, chatId: 'synthetic-chat-A', characterId: 3, groupId: null, isolationKey: '' };
+  const hostChat = [{ mes: '合成测试消息', swipe_id: 0, swipes: ['候选 A', '候选 B'] }];
   const api = {
     getTableHistoryContext: () => ({ ...context }),
     exportTableAsJson: () => runtime,
@@ -89,10 +96,14 @@ function harness(options = {}) {
   };
   const noOp = () => {};
   const sandbox = {
-    ...helper.exports, api,
+    ...helper.exports, ...tableAccess.exports, api,
     console: Object.fromEntries(['info', 'warn', 'error', 'debug'].map(level =>
       [level, (...args) => logs.push({ level, args })])),
-    getCore: () => ({ getDB: () => api, hostWindow: { fetch: () => {} }, ST: { getContext: () => ({ ...context, chat: [{ mes: '合成测试消息' }] }) } }),
+    getCore: () => ({ getDB: () => api, hostWindow: { fetch: () => {} }, ST: { getContext: () => ({ ...context, chat: hostChat, swipe: options.hostSwipe }) } }),
+    renderInterface: () => { stats.renders = (stats.renders || 0) + 1; },
+    window: { toastr: { info: message => logs.push({ level: 'info', args: [message] }) } },
+    showActionableErrorToast: message => logs.push({ level: 'warn', args: [message] }),
+    setTimeout: (fn, delay) => { if (options.schedule) return options.schedule(fn, delay); throw new Error('意外的延时任务'); },
     getCurrentContextFingerprint: () => JSON.stringify(context),
     cloneRuntimeDataValue: clone,
     // Host request/response behavior is exercised separately by host-persistence.test.cjs.
@@ -114,17 +125,24 @@ function harness(options = {}) {
     findDiffSnapshotEntry: (data, key, desired) => data?.[key] ? { key, sheet: data[key] } : null,
   };
   vm.createContext(sandbox);
-  const prelude = 'let databaseWriteEpoch = 0; let saveQueue = Promise.resolve(); let cachedRawData = null;';
+  const prelude = 'let databaseWriteEpoch = 0; let swipeTransitions = 0; let waitingForSwipeTable = false; let activeSaveContext = null; let saveQueue = Promise.resolve(); let cachedRawData = null;';
   const tail = `globalThis.runSave = saveRegexTransformViaCrud;
     globalThis.findCrudRowIndex = getCrudRowIndexById;
     globalThis.transform = (data, rules) => RegexTransformationEngine.applyToTable(data, rules);
     globalThis.bumpEpoch = () => { databaseWriteEpoch += 1; };
+    globalThis.setSwipePending = pending => { swipeTransitions = pending ? 1 : 0; };
+    globalThis.waitForTable = () => { waitingForSwipeTable = true; };
+    globalThis.recoverSwipeView = recoverSwipeView;
+    globalThis.captureTableView = captureTableView;
+    globalThis.guardTableDialog = guardTableDialog;
+    globalThis.enqueue = runInSaveQueue;
+    globalThis.getWritableApi = assertRuntimeCrudApi;
     globalThis.getCache = () => cachedRawData;
     globalThis.blockQueue = p => { saveQueue = p; };`;
   vm.runInContext(ts.transpileModule(`${prelude}\n${extracted}\n${tail}`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText, sandbox);
-  return { api, context, calls, logs, stats, sandbox, before: () => clone(runtime), mutate: callback => callback(runtime),
+  return { api, context, hostChat, calls, logs, stats, sandbox, before: () => clone(runtime), mutate: callback => callback(runtime),
     reopen: () => { runtime = clone(persisted); return clone(runtime); }, disk: () => clone(persisted) };
 }
 
@@ -247,6 +265,106 @@ test('queued chat/isolation switches and ABA event abort with zero writes', asyn
     assert.equal(h.calls.length, 0);
     assert.equal(h.sandbox.getCache(), null);
   }
+});
+
+test('同一聊天、同一行值切换候选后，排队的保存不进入数据库，即使事件尚未传给前端', async () => {
+  const h = harness();
+  const before = h.before();
+  const desired = clone(before);
+  desired.sheet_jue_se.content[1][2] = '候选 A 的修改';
+  let resume;
+  h.sandbox.blockQueue(new Promise(resolve => { resume = resolve; }));
+  const queued = h.sandbox.runSave(before, desired, ['sheet_jue_se']);
+  h.hostChat[0].swipe_id = 1;
+  resume();
+  await assert.rejects(queued, /候选回复已切换/);
+  assert.equal(h.calls.length, 0);
+  assert.deepEqual(h.before(), before);
+});
+
+test('正在运行的旧队列任务在等待后不能重新绑定新候选，之后新任务可以保存', async () => {
+  const h = harness();
+  let started, resume;
+  const ready = new Promise(resolve => { started = resolve; });
+  const wait = new Promise(resolve => { resume = resolve; });
+  const queued = h.sandbox.enqueue(async () => {
+    started();
+    await wait;
+    return h.sandbox.getWritableApi().updateCell({ tableName: '重要角色表', rowIndex: 1, colIdentifier: '状态', value: '旧候选', skipNotify: true });
+  });
+  await ready;
+  h.hostChat[0].swipe_id = 1;
+  resume();
+  await assert.rejects(queued, /候选回复已切换/);
+  assert.equal(h.calls.length, 0);
+  h.sandbox.setSwipePending(true);
+  await assert.rejects(h.sandbox.enqueue(async () => {}), /正在切换/);
+  h.sandbox.setSwipePending(false);
+  const before = h.before();
+  const desired = clone(before);
+  desired.sheet_jue_se.content[1][2] = '新候选';
+  await h.sandbox.runSave(before, desired, ['sheet_jue_se']);
+  assert.equal(h.calls.length, 1);
+});
+
+test('普通追加消息不更改原楼的候选身份', () => {
+  const h = harness();
+  const bound = h.sandbox.getWritableApi();
+  h.hostChat.push({ is_user: true, mes: '下一条消息' });
+  bound.assertCurrent();
+  h.hostChat[0].swipe_id = 1;
+  assert.throws(() => bound.assertCurrent(), /候选回复已切换/);
+});
+
+test('旧编辑窗不能把 A 的草稿提交给 B，返回 A 后旧视图仍然失效', () => {
+  const h = harness();
+  const verifyOldEditor = h.sandbox.captureTableView();
+  h.hostChat[0].swipe_id = 1;
+  assert.throws(verifyOldEditor, /候选回复已切换/);
+  h.hostChat[0].swipe_id = 0;
+  h.sandbox.bumpEpoch();
+  assert.throws(verifyOldEditor, /候选回复已切换/);
+  h.sandbox.captureTableView()();
+});
+
+test('真实编辑器保存按钮的前置监听在候选变化后终止点击，且主动关闭旧窗口', () => {
+  const h = harness();
+  let clicked, removed = false, stopped = false;
+  const dialog = {
+    attr() {},
+    find: () => ({ on: (_event, listener) => { clicked = listener; } }),
+    remove: () => { removed = true; },
+  };
+  h.sandbox.guardTableDialog(dialog, '#dlg-save');
+  const event = { preventDefault() {}, stopImmediatePropagation() { stopped = true; } };
+  clicked(event);
+  assert.equal(stopped, false);
+  h.hostChat[0].swipe_id = 1;
+  clicked(event);
+  assert.equal(stopped, true);
+  assert.equal(removed, true);
+});
+
+test('宿主先收到 Swipe，数据库晚注册或空表没有通知时，直到宿主结束才能接受新操作', async () => {
+  let state = 'swiping', retry;
+  const h = harness({ hostSwipe: { state: () => state }, schedule: fn => { retry = fn; } });
+  h.hostChat[0].swipes = ['仅有的回复'];
+  h.sandbox.waitForTable();
+  h.sandbox.recoverSwipeView(0);
+  assert.equal(typeof retry, 'function');
+  await assert.rejects(h.sandbox.enqueue(async () => {}), /正在切换/);
+  state = 'none';
+  retry();
+  assert.equal(h.stats.renders, 1);
+  assert.equal(await h.sandbox.enqueue(async () => '可以编辑'), '可以编辑');
+});
+
+test('旧宿主缺少候选状态且数据库一直未发通知时，说明如何从当前聊天恢复', () => {
+  const h = harness();
+  h.sandbox.waitForTable();
+  h.sandbox.recoverSwipeView(0);
+  assert.throws(() => h.sandbox.getWritableApi(), /正在切换/);
+  assert.ok(h.logs.some(log => String(log.args[0]).includes('重新打开当前聊天')));
 });
 
 test('switch after awaited API prevents remaining writes, cache publication and success', async () => {

@@ -64,6 +64,7 @@ async page => {
     await test('正常启动、重复加载和桥接隔离', async () => {
       await reset('mode=normal');
       await waitState('running');
+      await page.locator('.acu-wrapper.acu-dice-ui-root').first().waitFor({ state: 'attached', timeout: 15_000 });
       const probe = await page.evaluate(async () => (await import('/probes.js')).run());
       assert(probe.identity && probe.propertyForwarded && probe.fetchStatus === 200, '桥接窗口或 fetch 不正确');
       assert(probe.hostOnerrorPreserved && probe.consoleIsolated && probe.ownedRemoved, '宿主监听或日志受到影响');

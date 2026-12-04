@@ -17,6 +17,7 @@ const loadTs = file => {
 };
 const attributes = loadTs('chat-attributes.ts');
 const guard = loadTs('crud-write-guard.ts');
+const tableAccess = loadTs('database-table-access.ts');
 const clone = value => JSON.parse(JSON.stringify(value));
 
 function fixture() {
@@ -65,6 +66,7 @@ function harness(sharedStorage = storage(), initial = fixture()) {
   }
   visit(ast);
   const names = [
+    'getDatabaseWriteEpoch', 'getWriteChat', 'getHostSwipeState', 'assertDatabaseTableWritable',
     'findAttributeColumnIndices', 'pickFallbackAttributeColumn', 'findPrimaryAttributeColumns',
     'findCharacterAttributeRow', 'attributeTransactions', 'captureChatAttributeBinding',
     'tryCaptureChatAttributeBinding', 'requireChatAttributeBinding', 'getChatAttributeTransaction',
@@ -80,7 +82,7 @@ function harness(sharedStorage = storage(), initial = fixture()) {
     return declarations.get(name);
   }).join('\n');
   const sandbox = {
-    ...attributes, ...guard, localStorage: sharedStorage, console: { info() {}, warn() {}, error() {}, log() {} },
+    ...attributes, ...guard, ...tableAccess, localStorage: sharedStorage, console: { info() {}, warn() {}, error() {}, log() {} },
     window: {}, api,
     getCore: () => ({ getDB: () => api, ST: { getContext: () => ({ ...context }) } }),
     getTableData: () => clone(runtime),
@@ -116,7 +118,7 @@ function harness(sharedStorage = storage(), initial = fixture()) {
     clearPresetAttributesForCharacter, updateSingleAttribute, executeEffects, findCharacterAttributeRow,
     processJsonData, readChatAttributesForSheetRow, readDashboardChatAttributes, renderIndependentCharacterAttributes };
     globalThis.bumpEpoch = () => { databaseWriteEpoch += 1; };`;
-  vm.runInContext(ts.transpileModule(`let databaseWriteEpoch = 0;\n${extracted}\n${tail}`, {
+  vm.runInContext(ts.transpileModule(`let databaseWriteEpoch = 0; let swipeTransitions = 0; let waitingForSwipeTable = false; let activeSaveContext = null;\n${extracted}\n${tail}`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText, sandbox);
   return { sandbox, subject: sandbox.subject, context, api, storage: sharedStorage,

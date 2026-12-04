@@ -28,7 +28,7 @@ try {
   run(['read-tree', baseline], { env });
   run(['apply', '--check', '--cached', '-'], { env, input: patch });
   await mkdir(path.join(root, 'patches'), { recursive: true });
-  const destination = path.join(root, 'patches', 'dice-v6.32-V1.0.1.patch');
+  const destination = path.join(root, 'patches', 'dice-v6.32-V1.0.2.patch');
   await writeFile(destination, patch, 'utf8');
   console.log(`源码补丁可干净应用于固定 v6.32 基线：${destination}`);
 } finally {

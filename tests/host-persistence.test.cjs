@@ -103,6 +103,37 @@ test('对象字段顺序不同仍能确认，数组顺序或任一持久值不�
   await assert.rejects(verifyHostChatPersistence(f.options), /宿主聊天副本与当前聊天不一致/);
 });
 
+test('宿主在回读前后补齐楼层编号和 false 标志时，个人与群聊均能确认', async () => {
+  for (const group of [true, false]) {
+    const f = fixture(group);
+    f.chat[0].message_id = null;
+    const disk = clone(f.chat);
+    Object.assign(disk[0], { message_id: '0', is_system: false });
+    Object.assign(disk[1], { message_id: 1, is_user: false, is_system: false });
+    f.options.verifyReplay = async () => {
+      Object.assign(f.chat[1], { message_id: '', is_user: false });
+    };
+    f.options.fetchImpl = async () => f.response(group ? disk : [{ chat_metadata: {} }, ...disk]);
+    await verifyHostChatPersistence(f.options);
+  }
+});
+
+test('楼层错位、候选、角色与嵌套表帧字段仍严格核对', async () => {
+  for (const change of [
+    row => { row.message_id = 0; },
+    row => { row.is_system = true; },
+    row => { row.is_user = true; },
+    row => { row.swipe_id = 1; },
+    row => { row.TavernDB_ACU_IsolatedData[''].storageFrame.is_user = false; },
+  ]) {
+    const f = fixture();
+    const disk = clone(f.chat);
+    change(disk[1]);
+    f.options.fetchImpl = async () => f.response([{ chat_metadata: {} }, ...disk]);
+    await assert.rejects(verifyHostChatPersistence(f.options), /宿主聊天副本与当前聊天不一致/);
+  }
+});
+
 test('数据库隔离环境或宿主聊天在途切换时不能确认成功', async () => {
   for (const mutate of [
     f => {

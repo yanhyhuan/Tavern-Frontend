@@ -1,5 +1,7 @@
 # 来源与修改
 
+V1.0.2 于 2026-12-04 适配 AlbusKen/shujuku 的 naiv1.4.3（4a18861）。内置八表模板仍沿用下文记载的 1.3.6 原件。
+
 Tavern Frontend / 数据库 骰子系统 V1.0.1 基于 jerryzmtz 的
 my-tavern-scripts v6.32，原始提交：
 `0b8bf2498d066a20d26e0418e3eec50d8bb04368`。

@@ -1,6 +1,6 @@
 import { createDiceBridge } from './bridge.js';
 
-export const PATCH_VERSION = 'V1.0.1';
+export const PATCH_VERSION = 'V1.0.2';
 export const STATE_KEY = Symbol.for('acu.dice.compat.extension');
 const READY_TIMEOUT_MS = 60_000;
 const READY_POLL_MS = 200;

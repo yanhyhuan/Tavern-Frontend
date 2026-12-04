@@ -2,10 +2,11 @@
 /* Modified by yanhyhuan on 2026-11-06: Tavern Frontend V1.0.1 database-template, public-CRUD and extension compatibility. Upstream: jerryzmtz/my-tavern-scripts v6.32; see LICENSE. */
 import { ELEMENT_EMOJI_MAP, LOCATION_EMOJI_MAP, RELATION_ICON_MAP } from './emoji-maps';
 import { MAIN_STYLES } from './styles';
-import { bindCrudWriteContext, prepareRegexCellChanges, countVerifiedRegexChanges, assertRegexScopeUnchanged } from './crud-write-guard';
+import { bindCrudWriteContext, captureSwipeCandidate, prepareRegexCellChanges, countVerifiedRegexChanges, assertRegexScopeUnchanged } from './crud-write-guard';
 import { verifyHostChatPersistence } from './host-persistence-verifier';
 import { createChatAttributeStore, getChatAttributeIdentity, normalizeChatAttributeScope, type ChatAttributeBinding, type ChatAttributeIdentity } from './chat-attributes';
 import { setDatabaseToastMute } from './database-toast-mute';
+import { createTableModeObserver, databaseReadOnlyMessage, inspectDatabaseTableAccess, requireWritableDatabaseTable } from './database-table-access';
 import { showActionableErrorToast } from './actionable-error-toast';
 import { TUTORIAL_SCOPE_LIST, createTutorialModule, type TutorialModule, type TutorialScope } from './tutorial';
 import { createDialogueIndentRenderer, normalizeDialogueIndentStrategy } from './dialogue-indent-renderer';
@@ -29,7 +30,9 @@ import {
   exportTableTemplateRequirementPreset,
   getTemplateInspectionSheets as getRequirementInspectionSheets,
   inspectTableTemplateWithPreset,
+  matchesImportedTemplate,
   normalizeTableTemplateRequirementPreset,
+  templateFingerprint,
 } from './table-template-requirements';
 import type {
   TemplateInspectionIssue,
@@ -2404,7 +2407,7 @@ import {
     offSceneNpcWeight: 5,
   };
   const PRESET_FORMAT_VERSION = '1.8.5'; // 预设格式版本号（全局共享，用于数据验证规则、管理属性规则等）
-  const SCRIPT_VERSION = 'V1.0.1'; // 脚本版本号
+  const SCRIPT_VERSION = 'V1.0.2'; // 脚本版本号
 
   // 比较版本号（简单比较，假设版本号格式为 "x.y.z"）
   const compareVersion = (v1, v2) => {
@@ -15357,6 +15360,7 @@ ${attributeScaleStr}`,
       return;
     }
 
+    assertDatabaseTableWritable(dbApi);
     const rawTemplate = dbApi.getTableTemplate();
     const template = rawTemplate && typeof rawTemplate === 'object' ? (rawTemplate as TemplateRecordDebug) : null;
     if (!template) {
@@ -15522,6 +15526,7 @@ ${attributeScaleStr}`,
       return;
     }
 
+    assertDatabaseTableWritable(dbApi);
     const rawTemplate = dbApi.getTableTemplate();
     const templateRecord = rawTemplate && typeof rawTemplate === 'object' ? (rawTemplate as TemplateRecordDebug) : null;
     const templateKeys = templateRecord ? Object.keys(templateRecord) : [];
@@ -19528,6 +19533,59 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   };
 
   let databaseWriteEpoch = 0;
+  let swipeTransitions = 0;
+  let waitingForSwipeTable = false;
+  let activeSaveContext: { assertCurrent: () => void } | null = null;
+  const getWriteChat = () => getCore().ST?.getContext?.()?.chat;
+  const getHostSwipeState = () => getCore().ST?.getContext?.()?.swipe?.state?.();
+  const getDatabaseWriteEpoch = () => {
+    if (swipeTransitions > 0 || waitingForSwipeTable || getHostSwipeState() === 'swiping') {
+      throw new Error('数据库正在切换候选回复，请等表格刷新后再保存。');
+    }
+    return databaseWriteEpoch;
+  };
+  const recoverSwipeView = (epoch: number): void => {
+    if (!waitingForSwipeTable || epoch !== databaseWriteEpoch) return;
+    const state = getHostSwipeState();
+    if (state === 'swiping' || swipeTransitions > 0) {
+      setTimeout(() => recoverSwipeView(epoch), 500);
+      return;
+    }
+    if (state === 'none') {
+      // ST 在 await 所有 MESSAGE_SWIPED 监听并完成候选切换后才回到 none。未登记候选和空表也可能没有额外更新通知。
+      waitingForSwipeTable = false;
+      renderInterface();
+      return;
+    }
+    window.toastr?.info('数据库尚未通知候选表已就绪。重新打开当前聊天即可重新读取并恢复编辑。', '候选回复');
+  };
+  const captureTableView = (): (() => void) => {
+    const epoch = databaseWriteEpoch;
+    const sameCandidate = captureSwipeCandidate(getWriteChat);
+    return () => {
+      if (epoch !== getDatabaseWriteEpoch() || !sameCandidate()) {
+        throw new Error('聊天或候选回复已切换，请在当前表格重新打开操作。');
+      }
+    };
+  };
+  const guardTableDialog = (dialog: JQuery, saveSelector: string): void => {
+    const assertCurrent = captureTableView();
+    dialog.attr('data-acu-table-editor', '');
+    dialog.find(saveSelector).on('click', event => {
+      try {
+        assertCurrent();
+      } catch (error) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        dialog.remove();
+        showActionableErrorToast(getRuntimeErrorMessage(error), { title: '操作已取消' });
+      }
+    });
+  };
+  const tableViewStillOpen = (assertOrigin: () => void): boolean => {
+    try { assertOrigin(); return true; }
+    catch { return false; }
+  };
   const effectRunControllers = new Set<{ process: (payload?: unknown) => Promise<void>; cancel: () => number }>();
   let isAutoTransforming = false; // 防止自动转换循环触发
   let tablePageStates = {};
@@ -19548,6 +19606,8 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     _lastValidationCount: 0,
 
     handleUpdate: () => {
+      waitingForSwipeTable = false;
+      if (swipeTransitions > 0) return;
       // === 更新拦截逻辑（检查启用了 intercept 的规则） ===
       let newData: unknown = null;
       try {
@@ -19851,6 +19911,16 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   };
 
   const ACU_DATABASE_NEW_UI_MENU_SELECTOR = '#acu-v2-menu-item';
+  const assertDatabaseTableWritable = (api: unknown): void => {
+    getDatabaseWriteEpoch();
+    activeSaveContext?.assertCurrent();
+    if (api !== getCore().getDB()) throw new Error('数据库已切换，请重新打开当前操作。');
+    requireWritableDatabaseTable(api, getCore().ST?.getContext?.());
+  };
+  const tableModeObserver = createTableModeObserver(() => {
+    cachedRawData = null;
+    hasUnsavedChanges = false;
+  }, () => renderInterface());
   const ACU_DATABASE_NEW_UI_API_METHODS = [
     'openApp',
     'openMain',
@@ -20229,8 +20299,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     }
 
     if (buttonResult.status === 'found') {
-      buttonResult.button.click();
-      return { status: 'updated', source: '新版填表工作台按钮' };
+      return runMaybeAsyncDatabaseManualUpdate(() => buttonResult.button.click(), '新版填表工作台按钮');
     }
 
     if (buttonResult.status === 'disabled') {
@@ -20249,6 +20318,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     source: string,
   ): Promise<DatabaseManualUpdateResult> => {
     try {
+      assertDatabaseTableWritable(getCore().getDB());
       const result = updater();
       if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
         const resolved = await result;
@@ -20292,7 +20362,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     return failedResult || { status: 'unavailable' };
   };
 
-  const runDatabaseManualUpdateViaLegacyButton = (): DatabaseManualUpdateResult => {
+  const runDatabaseManualUpdateViaLegacyButton = async (): Promise<DatabaseManualUpdateResult> => {
     for (const targetWindow of collectAccessibleRuntimeWindows()) {
       const targetDocument = getAccessibleDocument(targetWindow);
       const manualUpdateButton = targetDocument?.querySelector<HTMLElement>(
@@ -20300,14 +20370,15 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       );
       if (!manualUpdateButton || typeof manualUpdateButton.click !== 'function') continue;
 
-      manualUpdateButton.click();
-      return { status: 'updated', source: '旧版数据库设置面板手动填表按钮' };
+      return runMaybeAsyncDatabaseManualUpdate(() => manualUpdateButton.click(), '旧版数据库设置面板手动填表按钮');
     }
 
     return { status: 'unavailable' };
   };
 
   const runDatabaseManualUpdate = async (): Promise<DatabaseManualUpdateResult> => {
+    try { assertDatabaseTableWritable(getCore().getDB()); }
+    catch (error) { return { status: 'failed', source: '数据库表格', error }; }
     const newUiApiResult = await runDatabaseManualUpdateViaApi({ includeLegacyApi: false });
     if (newUiApiResult.status !== 'unavailable') return newUiApiResult;
 
@@ -20317,7 +20388,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     const legacyApiResult = await runDatabaseManualUpdateViaApi({ includeLegacyApi: true });
     if (legacyApiResult.status === 'updated') return legacyApiResult;
 
-    const legacyButtonResult = runDatabaseManualUpdateViaLegacyButton();
+    const legacyButtonResult = await runDatabaseManualUpdateViaLegacyButton();
     if (legacyButtonResult.status === 'updated') return legacyButtonResult;
 
     if (hasDatabaseNewUiRuntime()) {
@@ -23068,7 +23139,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     if (!api || typeof api.getTableHistoryContext !== 'function') {
       throw new Error('数据库缺少公开聊天/隔离环境接口，无法使用独立属性。');
     }
-    const guard = bindCrudWriteContext(api, () => getCore().getDB(), () => databaseWriteEpoch);
+    const guard = bindCrudWriteContext(api, () => getCore().getDB(), getDatabaseWriteEpoch, getWriteChat);
     const scope = normalizeChatAttributeScope(api.getTableHistoryContext());
     const assertCurrent = () => {
       guard.assertCurrent();
@@ -23100,6 +23171,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     return transaction;
   };
   const assertChatAttributeIdentityCurrent = (identity: ChatAttributeIdentity, binding: ChatAttributeBinding): void => {
+    assertDatabaseTableWritable(getCore().getDB());
     binding.assertCurrent();
     const data = getTableData({ silent: true });
     const sheet = data?.[identity.sheetKey];
@@ -36116,6 +36188,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     dialog.find('#dlg-card-cancel').click(closeDialog);
 
     // 保存逻辑：使用即时保存 + 单行快照更新（保留其他行的AI变更高亮）
+    guardTableDialog(dialog, '#dlg-card-save');
     dialog.find('#dlg-card-save').click(async () => {
       let rawData = cachedRawData || getTableData() || loadSnapshot();
       if (rawData && rawData[tableKey]) {
@@ -36291,9 +36364,10 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   }
 
   interface DiceConfigBackupTableTemplateRollbackSnapshot {
-    template?: unknown;
-    warning?: string;
-    binding?: ChatAttributeBinding;
+    template: Record<string, unknown>;
+    binding: ChatAttributeBinding;
+    committed: boolean;
+    committedTemplate?: Record<string, unknown>;
   }
 
   type DiceProfileSourceType = 'user' | 'imported' | 'character' | 'character_card' | 'snapshot';
@@ -36533,6 +36607,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
   interface DiceConfigBackupTableTemplateApi {
     getTableTemplate?: () => unknown;
+    isTableFillInProgress?: () => boolean;
     importTemplateFromData?: (template: unknown, options?: { scope?: string }) => Promise<unknown> | unknown;
   }
 
@@ -38028,59 +38103,68 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     return result;
   };
 
-  const getDiceConfigBackupTableTemplateRollbackSnapshot = (binding: ChatAttributeBinding): DiceConfigBackupTableTemplateRollbackSnapshot => {
-    const api = getDiceConfigBackupTableTemplateApi();
-    if (!api || typeof api.getTableTemplate !== 'function') {
-      return { warning: '当前数据库表格模板: 数据库模板读取 API 不可用，已取消恢复以避免无法回滚。' };
-    }
-    try {
-      binding.assertCurrent();
-      const template = api.getTableTemplate();
-      binding.assertCurrent();
-      if (!isDiceConfigBackupRecord(template)) {
-        return { warning: '当前数据库表格模板: 恢复前没有可用模板快照，已取消恢复以避免无法回滚。' };
-      }
-      return { template: cloneDiceConfigBackupValue(template), binding };
-    } catch (error) {
-      console.warn('[DICE]配置备份读取数据库表格模板回滚快照失败:', error);
-      const message = error instanceof Error ? error.message : String(error);
-      return { warning: `当前数据库表格模板: 读取回滚快照失败，已取消恢复：${message}` };
-    }
+  const readDiceConfigBackupChatTemplate = (binding: ChatAttributeBinding): Record<string, unknown> => {
+    binding.assertCurrent();
+    const template = getDiceConfigBackupTableTemplateApi()?.getTableTemplate?.();
+    binding.assertCurrent();
+    if (!isDiceConfigBackupRecord(template)) throw new Error('无法读取当前聊天模板，请重新打开聊天核对。');
+    return template;
   };
 
-  const restoreDiceConfigBackupTableTemplateRollbackSnapshot = async (snapshot: unknown): Promise<string[]> => {
-    const warnings: string[] = [];
-    const template =
-      isDiceConfigBackupRecord(snapshot) && 'template' in snapshot
-        ? (snapshot as DiceConfigBackupTableTemplateRollbackSnapshot).template
-        : snapshot;
-    if (!isDiceConfigBackupRecord(template)) {
-      warnings.push('当前数据库表格模板: 恢复前没有可用模板快照，无法自动撤回已导入的模板。');
-      return warnings;
-    }
+  const assertDiceConfigBackupTemplateWritable = (binding: ChatAttributeBinding) => {
+    binding.assertCurrent();
     const api = getDiceConfigBackupTableTemplateApi();
-    if (!api || typeof api.importTemplateFromData !== 'function') {
-      warnings.push('当前数据库表格模板: 数据库模板导入 API 不可用，无法自动回滚模板。');
-      return warnings;
+    if (typeof api?.importTemplateFromData !== 'function') throw new Error('数据库模板导入 API 不可用。');
+    // 旧版没有忙闲查询；新版只有明确返回 false 才能开始写入。
+    if (api.isTableFillInProgress !== undefined && api.isTableFillInProgress() !== false) {
+      throw new Error('数据库正在填表、已排队或尚未确认空闲，请稍后重试。');
     }
+    assertDatabaseTableWritable(api);
+    binding.assertCurrent();
+    return api.importTemplateFromData.bind(api);
+  };
+
+  const importDiceConfigBackupChatTemplate = async (
+    template: Record<string, unknown>, expectedTemplate: Record<string, unknown>, binding: ChatAttributeBinding,
+    onCommitted?: () => void,
+  ): Promise<{ result: Record<string, unknown>; verifiedTemplate?: Record<string, unknown> }> => {
+    if (templateFingerprint(readDiceConfigBackupChatTemplate(binding)) !== templateFingerprint(expectedTemplate)) {
+      throw new Error('当前聊天模板已变化，请重新核对模板后再操作。');
+    }
+    const importTemplate = assertDiceConfigBackupTemplateWritable(binding);
+    let result: unknown;
     try {
-      const binding = isDiceConfigBackupRecord(snapshot) ? (snapshot as DiceConfigBackupTableTemplateRollbackSnapshot).binding : undefined;
-      if (!binding) throw new Error('缺少原聊天环境绑定，不能自动回滚。');
-      binding.assertCurrent();
-      const result = await Promise.resolve(api.importTemplateFromData(cloneDiceConfigBackupValue(template), { scope: 'chat' }));
-      binding.assertCurrent();
-      if (!isDiceConfigBackupRecord(result) || result.success !== true || result.scope !== 'chat') {
-        const message = isDiceConfigBackupRecord(result) && typeof result.message === 'string' ? result.message : '未知错误';
-        warnings.push(`当前数据库表格模板: 回滚失败：${message}`);
-      } else if (result.runtimeReady === false || result.warning || result.postCommitWarning) {
-        warnings.push(`当前数据库表格模板: 回滚已提交但运行状态未确认：${String(result.warning || result.postCommitWarning || result.message || '请重新加载聊天核对。')}`);
-      }
+      result = await importTemplate(cloneDiceConfigBackupValue(template), { scope: 'chat' });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      warnings.push(`当前数据库表格模板: 回滚异常：${message}`);
+      throw new Error(`数据库模板提交结果不明，请重新打开原聊天核对：${error instanceof Error ? error.message : String(error)}`);
     }
-    warnings.forEach(warning => console.warn('[DICE]配置备份回滚数据库表格模板提示:', warning));
-    return warnings;
+    if (!isDiceConfigBackupRecord(result) || result.scope !== 'chat' || typeof result.success !== 'boolean') {
+      throw new Error('数据库未确认当前聊天模板的提交结果，请重新打开原聊天核对。');
+    }
+    if (!result.success) throw new Error(String(result.message || '数据库拒绝导入当前聊天模板。'));
+    onCommitted?.();
+    binding.assertCurrent();
+    if (result.runtimeReady === false || result.warning || result.postCommitWarning) return { result };
+    const verifiedTemplate = cloneDiceConfigBackupValue(readDiceConfigBackupChatTemplate(binding));
+    if (!matchesImportedTemplate(template, verifiedTemplate, expectedTemplate)) {
+      throw new Error('数据库已报告提交，但模板回读与本次请求不一致。已保留当前模板，请重新打开原聊天核对。');
+    }
+    return { result, verifiedTemplate };
+  };
+
+  const restoreDiceConfigBackupTableTemplateRollbackSnapshot = async (
+    snapshot: DiceConfigBackupTableTemplateRollbackSnapshot,
+  ): Promise<string[]> => {
+    try {
+      if (!snapshot.committedTemplate) throw new Error('无法核对已提交的模板，请重新打开原聊天核对。');
+      const { result } = await importDiceConfigBackupChatTemplate(snapshot.template, snapshot.committedTemplate, snapshot.binding);
+      if (result.runtimeReady === false || result.warning || result.postCommitWarning) {
+        return [`旧模板已提交，但运行状态未确认：${String(result.warning || result.postCommitWarning || result.message || '请重新加载聊天核对。')}`];
+      }
+      return [];
+    } catch (error) {
+      return [`模板恢复已提交，未能确认旧模板回滚：${error instanceof Error ? error.message : String(error)}`];
+    }
   };
 
   const restoreDiceConfigBackupGachaCatalogRecords = async (
@@ -38146,8 +38230,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   const restoreDiceConfigBackupTableTemplate = async (
     templateValue: unknown,
     stats: DiceConfigBackupApplyStats,
-    onImportAttempt?: () => void,
-    binding?: ChatAttributeBinding,
+    snapshot?: DiceConfigBackupTableTemplateRollbackSnapshot,
   ): Promise<void> => {
     if (templateValue === undefined) {
       stats.skipped += 1;
@@ -38160,25 +38243,15 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       return;
     }
 
-    const api = getDiceConfigBackupTableTemplateApi();
-    if (!api || typeof api.importTemplateFromData !== 'function') {
-      throw new Error('数据库模板导入 API 不可用，无法恢复表格模板。');
-    }
-
-    const template = cloneDiceConfigBackupValue(templateValue);
-    if (!binding) throw new Error('缺少原聊天环境绑定，无法恢复表格模板。');
-    binding.assertCurrent();
-    onImportAttempt?.();
-    const result = await Promise.resolve(api.importTemplateFromData(template, { scope: 'chat' }));
-    binding.assertCurrent();
-    if (!isDiceConfigBackupRecord(result) || result.success !== true || result.scope !== 'chat') {
-      const message = isDiceConfigBackupRecord(result) && typeof result.message === 'string' ? result.message : '数据库模板导入失败或返回值无效';
-      throw new Error(message);
-    }
+    if (!snapshot) throw new Error('缺少原聊天模板快照，无法恢复表格模板。');
+    const { result, verifiedTemplate } = await importDiceConfigBackupChatTemplate(
+      templateValue, snapshot.template, snapshot.binding, () => { snapshot.committed = true; },
+    );
     if (result.runtimeReady === false || result.warning || result.postCommitWarning) {
       stats.warnings.push(`当前数据库表格模板: 已提交，但运行状态未确认：${String(result.warning || result.postCommitWarning || result.message || '请重新加载聊天核对。')}`);
+    } else {
+      snapshot.committedTemplate = verifiedTemplate;
     }
-    console.info('[DICE]配置备份已调用数据库本体 API 导入表格模板:', result);
     stats.added += 1;
   };
 
@@ -38188,8 +38261,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     stats: DiceConfigBackupApplyStats,
     options: {
       gachaItemIdMap?: Map<string, string>;
-      onTableTemplateImportAttempt?: () => void;
-      tableTemplateBinding?: ChatAttributeBinding;
+      tableTemplateSnapshot?: DiceConfigBackupTableTemplateRollbackSnapshot;
       rawData?: unknown;
     } = {},
   ): Promise<void> => {
@@ -38197,8 +38269,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       await restoreDiceConfigBackupTableTemplate(
         payload.resources?.[DICE_CONFIG_BACKUP_TABLE_TEMPLATE_RESOURCE_KEY],
         stats,
-        options.onTableTemplateImportAttempt,
-        options.tableTemplateBinding,
+        options.tableTemplateSnapshot,
       );
       return;
     }
@@ -38294,6 +38365,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     if (selectedIds.length === 0) throw new Error('请至少选择一个要恢复的模块');
     const tableTemplateBinding = selectedIds.includes('tableTemplate') && hasDiceConfigBackupTableTemplateResource(backup.modules.tableTemplate)
       ? captureChatAttributeBinding() : undefined;
+    if (tableTemplateBinding) assertDiceConfigBackupTemplateWritable(tableTemplateBinding);
 
     const stats: DiceConfigBackupApplyStats = {
       added: 0,
@@ -38333,11 +38405,14 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         ? await collectDiceConfigBackupGachaCatalogRollbackSnapshot()
         : null;
     if (gachaCatalogRollbackSnapshot?.warning) throw new Error(gachaCatalogRollbackSnapshot.warning);
-    const tableTemplateRollbackSnapshot =
-      selectedIds.includes('tableTemplate') && hasDiceConfigBackupTableTemplateResource(backup.modules.tableTemplate)
-        ? getDiceConfigBackupTableTemplateRollbackSnapshot(tableTemplateBinding!)
+    const tableTemplateRollbackSnapshot: DiceConfigBackupTableTemplateRollbackSnapshot | undefined =
+      tableTemplateBinding
+        ? {
+            template: cloneDiceConfigBackupValue(readDiceConfigBackupChatTemplate(tableTemplateBinding)),
+            binding: tableTemplateBinding,
+            committed: false,
+          }
         : undefined;
-    if (tableTemplateRollbackSnapshot?.warning) throw new Error(tableTemplateRollbackSnapshot.warning);
     const deferredTableTemplatePayload =
       selectedIds.includes('tableTemplate') && backup.modules.tableTemplate
         ? backup.modules.tableTemplate
@@ -38345,7 +38420,6 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     const deferredGachaPayload =
       selectedIds.includes('gachaSettings') && backup.modules.gachaSettings ? backup.modules.gachaSettings : null;
     const gachaItemIdMap = new Map<string, string>();
-    let tableTemplateResourceImportAttempted = false;
     let latestRestoreRawData: unknown = getRuntimeGachaRawData();
     const getTouchedCount = () => stats.added + stats.overwritten + stats.skipped;
     const pushRestoredModule = (moduleId: DiceConfigBackupModuleId, touchedBefore: number) => {
@@ -38382,15 +38456,15 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         const moduleTouchedBefore = getTouchedCount();
         const resourceAddedBefore = stats.added;
         await restoreDiceConfigBackupModuleResources('tableTemplate', deferredTableTemplatePayload, stats, {
-          onTableTemplateImportAttempt: () => {
-            tableTemplateResourceImportAttempted = true;
-          },
-          tableTemplateBinding,
+          tableTemplateSnapshot: tableTemplateRollbackSnapshot,
         });
         const tableTemplateResourceImported = stats.added > resourceAddedBefore;
         pushRestoredModule('tableTemplate', moduleTouchedBefore);
         if (tableTemplateResourceImported) {
           cachedRawData = null;
+          if (hasGachaCatalogResource && !tableTemplateRollbackSnapshot?.committedTemplate) {
+            throw new Error('聊天模板已提交，运行状态尚未确认，无法继续恢复商城目录。请重新加载原聊天。');
+          }
           syncDiceConfigBackupRuntimeAfterRestore(selectedIds, { closeSettings: true });
           latestRestoreRawData = getTableData({ silent: true }) || getRuntimeGachaRawData();
         }
@@ -38422,7 +38496,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       });
       rollbackWarnings.push(
         ...(await restoreDiceConfigBackupGachaCatalogSnapshot(gachaCatalogRollbackSnapshot)),
-        ...(tableTemplateResourceImportAttempted
+        ...(tableTemplateRollbackSnapshot?.committed
           ? await restoreDiceConfigBackupTableTemplateRollbackSnapshot(tableTemplateRollbackSnapshot)
           : []),
       );
@@ -38799,6 +38873,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     profileId: string,
     options: DiceProfileApplyOptions = {},
   ): Promise<DiceConfigBackupApplyStats> => {
+    const assertOrigin = captureTableView();
     const profile = await DiceProfileDB.get(profileId);
     if (!profile) throw new Error('未找到配置方案');
     const moduleIds = normalizeDiceProfileModuleIds(options.moduleIds || profile.moduleIds, profile.backup);
@@ -38808,6 +38883,9 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     }
     if (options.createSnapshot !== false) {
       await createDiceProfilePreApplySnapshot(profile);
+    }
+    if (moduleIds.includes('tableTemplate') && hasDiceConfigBackupTableTemplateResource(profile.backup.modules.tableTemplate)) {
+      assertOrigin();
     }
     const stats = await applyDiceConfigBackup(profile.backup, moduleIds);
     const appliedAt = new Date().toISOString();
@@ -40481,7 +40559,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
   const readRuntimeTableData = (api: unknown): unknown => {
     const record = api as Record<string, unknown> | null | undefined;
-    if (typeof record?.getCurrentData === 'function') {
+    if (!record?.zeroLayer && typeof record?.getCurrentData === 'function') {
       return (record.getCurrentData as () => unknown).call(api);
     }
     // 数据库本体当前公开面仍把只读快照暴露在 exportTableAsJson；写入保存必须走下方 CRUD。
@@ -40595,7 +40673,8 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     if (missing.length > 0) {
       throw new Error(`数据库本体版本过低，缺少新版表格 CRUD API：${missing.join(', ')}。请升级数据库本体后再保存。`);
     }
-    return bindCrudWriteContext(api, () => getCore().getDB(), () => databaseWriteEpoch);
+    assertDatabaseTableWritable(api);
+    return bindCrudWriteContext(api, () => getCore().getDB(), getDatabaseWriteEpoch, getWriteChat, () => assertDatabaseTableWritable(api));
   };
 
   const verifyRuntimeCrudPersistence = async (
@@ -41655,23 +41734,31 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
   const runInSaveQueue = async <T>(task: () => Promise<T>): Promise<T> => {
     const api = getCore().getDB();
-    const epoch = databaseWriteEpoch;
+    const epoch = getDatabaseWriteEpoch();
     const hostIdentity = getCurrentContextFingerprint();
+    const sameCandidate = captureSwipeCandidate(getWriteChat);
     // 队列也用于本地配置和 MVU 操作；仅实际 CRUD 路径要求数据库写入 API。
     const context = api?.getTableHistoryContext?.()
-      ? bindCrudWriteContext(api, () => getCore().getDB(), () => databaseWriteEpoch)
+      ? bindCrudWriteContext(api, () => getCore().getDB(), getDatabaseWriteEpoch, getWriteChat)
       : { assertCurrent: () => {
-          if (databaseWriteEpoch !== epoch || getCurrentContextFingerprint() !== hostIdentity) {
-            throw new Error('聊天环境已切换，已取消排队操作');
+          if (getDatabaseWriteEpoch() !== epoch || getCurrentContextFingerprint() !== hostIdentity || !sameCandidate()) {
+            throw new Error('聊天或候选回复已切换，已取消排队操作');
           }
         } };
     const operation = saveQueue
       .catch(error => {
         console.warn('[DICE]ACU runInSaveQueue previous step failed, continue next task:', error);
       })
-      .then(() => {
-        context.assertCurrent?.();
-        return task();
+      .then(async () => {
+        context.assertCurrent();
+        activeSaveContext = context;
+        try {
+          const result = await task();
+          context.assertCurrent();
+          return result;
+        } finally {
+          activeSaveContext = null;
+        }
       });
 
     saveQueue = operation
@@ -54328,6 +54415,11 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
   // 实际的渲染实现函数
   const _renderInterfaceImpl = () => {
+    if (swipeTransitions > 0 || waitingForSwipeTable) return;
+    if (getHostSwipeState() === 'swiping') {
+      renderInterfaceTimer = setTimeout(renderInterface, 250);
+      return;
+    }
     console.info('[DICE]开始渲染界面...');
     const { $ } = getCore();
 
@@ -54390,7 +54482,13 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     }
     let rawData;
     let isDataFromDatabase = false; // 标记数据是否来自数据库（需要检查自动替换）
-    if (hasUnsavedChanges && cachedRawData) {
+    const tableMode = tableModeObserver.observe(getCore().getDB(), getCore().ST?.getContext?.());
+    if (tableMode !== 'ordinary') {
+      // 旧的未提交草稿属于普通表，不能作为当前逻辑分支的可写缓存。
+      cachedRawData = null;
+      hasUnsavedChanges = false;
+    }
+    if (tableMode === 'ordinary' && hasUnsavedChanges && cachedRawData) {
       rawData = cachedRawData;
     } else {
       rawData = getTableData();
@@ -54399,7 +54497,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       // [自动替换] 应用auto模式的表格正则规则
       // 注意：只在非自动转换过程中执行，防止循环触发
       // 只在从数据库获取新数据时执行自动替换
-      if (rawData && !isAutoTransforming && isDataFromDatabase) {
+      if (tableMode === 'ordinary' && rawData && !isAutoTransforming && isDataFromDatabase) {
         try {
           const enabledRules = RegexTransformationManager.getEnabledRules();
 
@@ -54483,7 +54581,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     }
 
     const $searchInput = $('.acu-search-input');
-    if ($(DICE_ROOT_SELECTOR).length && $searchInput.is(':focus')) {
+    if (tableMode === 'ordinary' && !$('.acu-table-readonly-notice').length && $(DICE_ROOT_SELECTOR).length && $searchInput.is(':focus')) {
       if (rawData) {
         if (!isSaving) currentDiffMap = generateDiffMap(rawData);
         const tables = processJsonData(rawData);
@@ -54662,6 +54760,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
       html += `
                 <div class="acu-data-display ${shouldShowPanel ? 'visible' : ''} ${finalSavedHeight ? 'acu-manual-mode' : ''}" id="acu-data-area" style="${finalSavedHeight ? 'height:' + finalSavedHeight + 'px;' : ''}">
+                    ${tableMode === 'ordinary' ? '' : `<div class="acu-table-readonly-notice" role="status">${databaseReadOnlyMessage(tableMode)}${tableMode === 'unconfirmed' ? ' <button type="button" class="acu-table-mode-retry">重新检查</button>' : ''}</div>`}
                     ${
                       isGlobalInteractionsActive
                         ? renderGlobalInteractionsPanel(rawData)
@@ -54968,6 +55067,11 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     bindEvents(tables);
     bindOptionEvents();
     updateSaveButtonState();
+    if (tableMode !== 'ordinary') {
+      const root = $(DICE_ROOT_SELECTOR);
+      root.find('.acu-table-mode-retry').on('click', renderInterface);
+      root.find('#acu-btn-save-global, #acu-btn-force-update').prop('disabled', true).attr('title', databaseReadOnlyMessage(tableMode));
+    }
     if (Store.get(STORAGE_KEY_DASHBOARD_ACTIVE, false)) {
       hydrateCustomTableNameIconsIn($('#acu-data-area'));
     }
@@ -57219,6 +57323,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     dialog.find('#dlg-change-cancel').click(closeDialog);
     setupOverlayClose(dialog, 'acu-edit-overlay', closeDialog);
 
+    guardTableDialog(dialog, '#dlg-change-save');
     dialog.find('#dlg-change-save').click(async () => {
       let rawData = cachedRawData || getTableData();
       if (rawData && rawData[tableKey]) {
@@ -57370,6 +57475,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       $textarea.val(oldValue).trigger('input');
     });
 
+    guardTableDialog(dialog, '#dlg-single-save');
     dialog.find('#dlg-single-save').click(async () => {
       const newVal = $textarea.val();
       let rawData = cachedRawData || getTableData();
@@ -57477,6 +57583,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     });
 
     // 保存
+    guardTableDialog(dialog, '#dlg-row-save');
     dialog.find('#dlg-row-save').click(async () => {
       let rawData = cachedRawData || getTableData();
       if (!rawData?.[tableKey]?.content?.[rowIndex + 1]) {
@@ -60673,6 +60780,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   }
 
   const persistRawDataWithGacha = async (rawData: unknown, modifiedSheetKeys?: string[], state?: GachaState | null) => {
+    assertDatabaseTableWritable(getCore().getDB());
     const safeModifiedSheetKeys = (modifiedSheetKeys || [])
       .map(key => String(key || '').trim())
       .filter(key => key.startsWith('sheet_'));
@@ -60685,6 +60793,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     }
     // 抽卡、拆解、碎片兑换调用方已经在保存队列内，这里直接执行底层 CRUD 保存，避免队列自等待。
     await performSaveDataOnly(rawData, safeModifiedSheetKeys);
+    assertDatabaseTableWritable(getCore().getDB());
     if (state) assertSaveStoredGachaStateSnapshot(state);
   };
 
@@ -61613,6 +61722,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
   const renderGachaPanelHtml = rawData => {
     const config = getConfig();
+    const tableNotice = databaseReadOnlyMessage(inspectDatabaseTableAccess(getCore().getDB(), getCore().ST?.getContext?.()).mode);
     const horizontalScrollbarClass = config.showHorizontalScrollbar === true ? 'acu-show-horizontal-scrollbar' : '';
     const state = getGachaState(rawData, true) || createDefaultGachaState();
     const activePoolTag = getGachaActivePoolTag(state);
@@ -61708,13 +61818,14 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
             <div class="acu-gacha-recent-list">${recentRewardsHtml}</div>
           </details>
         </div>
+        ${tableNotice ? `<div role="status">${tableNotice} 商城暂不能发放奖励。</div>` : ''}
         <div class="acu-gacha-draw-row">
-          <button class="acu-dialog-btn acu-btn-confirm acu-gacha-draw-btn acu-gacha-draw-single" type="button" data-draw-count="1">
+          <button class="acu-dialog-btn acu-btn-confirm acu-gacha-draw-btn acu-gacha-draw-single" type="button" data-draw-count="1" ${tableNotice ? 'disabled' : ''}>
             <i class="fa-solid fa-wand-sparkles"></i>
             <span>单抽</span>
             <strong>${GACHA_DRAW_COST_SINGLE}</strong>
           </button>
-          <button class="acu-dialog-btn acu-btn-confirm acu-gacha-draw-btn acu-gacha-draw-ten" type="button" data-draw-count="10">
+          <button class="acu-dialog-btn acu-btn-confirm acu-gacha-draw-btn acu-gacha-draw-ten" type="button" data-draw-count="10" ${tableNotice ? 'disabled' : ''}>
             <i class="fa-solid fa-fire"></i>
             <span>十连</span>
             <strong>${GACHA_DRAW_COST_TEN}</strong>
@@ -61845,6 +61956,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
           return;
         }
         await ensureGachaCatalogLoaded(rawData);
+        assertDatabaseTableWritable(getCore().getDB());
 
         const state = touchGachaActivity(getGachaState(rawData, true));
         if (!state) {
@@ -62421,9 +62533,11 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   };
 
   const showGachaSettingsDialog = async () => {
+    const assertOrigin = captureTableView();
     const { $ } = getCore();
     const rawData = cachedRawData || getTableData();
     await ensureGachaCatalogLoaded(rawData);
+    if (!tableViewStillOpen(assertOrigin)) return;
     $('.acu-gacha-settings-overlay').remove();
 
     const config = getConfig();
@@ -62991,9 +63105,11 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   };
 
   const showGachaItemEditorDialog = async (itemId: string | null, initialPoolTag?: GachaPoolTag) => {
+    const assertOrigin = captureTableView();
     const { $ } = getCore();
     const rawData = cachedRawData || getTableData();
     await ensureGachaCatalogLoaded(rawData);
+    if (!tableViewStillOpen(assertOrigin)) return;
     const customItems = getCustomGachaItemDefinitions(rawData);
     const existingItem = itemId ? customItems.find(item => item.id === itemId) || null : null;
     if (itemId && !existingItem) {
@@ -63630,6 +63746,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
           }
         }
         const dismantleQuantity = dismantleUnits * dismantleUnitSize;
+        assertDatabaseTableWritable(getCore().getDB());
 
         const state = touchGachaActivity(getGachaState(context.rawData, true));
         if (!state) return;
@@ -64404,10 +64521,12 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   };
 
   const showGachaShardShop = async () => {
+    const assertOrigin = captureTableView();
     const { $ } = getCore();
     $('.acu-gacha-shard-shop-overlay').remove();
     const rawData = cachedRawData || getTableData();
     await ensureGachaCatalogLoaded(rawData);
+    if (!tableViewStillOpen(assertOrigin)) return;
     const overlay = $(renderGachaShardShopHtml(rawData));
     $('body').append(overlay);
     const overlayEl = overlay[0] as HTMLElement | undefined;
@@ -64437,6 +64556,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         await ensureGachaCatalogLoaded(rawData);
         const item = getAllGachaItemDefinitions(rawData).find(definition => definition.id === itemId);
         if (!item) return;
+        assertDatabaseTableWritable(getCore().getDB());
         if (!isGachaItemEnabled(item)) {
           if (window.toastr) window.toastr.warning('这个物品已禁用，暂时无法兑换');
           return;
@@ -64658,12 +64778,12 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
   const showGachaVisualization = async () => {
     const { $ } = getCore();
-    const openingContext = getCurrentContextFingerprint();
+    const assertOrigin = captureTableView();
     closeInventoryVisualization();
     closeGachaVisualization();
     const rawData = cachedRawData || getTableData();
     await ensureGachaCatalogLoaded(rawData);
-    if (openingContext !== getCurrentContextFingerprint() || $('.acu-gacha-overlay').length) return;
+    if (!tableViewStillOpen(assertOrigin) || $('.acu-gacha-overlay').length) return;
     const overlay = $(`<div class="acu-gacha-overlay acu-theme-${getConfig().theme}"></div>`);
     overlay.html(renderGachaPanelHtml(rawData));
     $('body').append(overlay);
@@ -65448,6 +65568,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   };
 
   const showInventoryGiftDialog = async rowIndex => {
+    const assertOrigin = captureTableView();
     const { $ } = getCore();
     const config = getConfig();
     const rawData = cachedRawData || getTableData();
@@ -65472,6 +65593,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       }),
     );
 
+    if (!tableViewStillOpen(assertOrigin)) return;
     const renderGiftOptions = (onlyPresent: boolean) => {
       const filteredCharacters = onlyPresent
         ? charactersWithAvatar.filter(character => character.isPresent)
@@ -69046,6 +69168,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   };
 
   const showCellMenu = (e, cell) => {
+    const assertOrigin = captureTableView();
     const { $ } = getCore();
     $('.acu-cell-menu, .acu-menu-backdrop').remove();
     const backdrop = $('<div class="acu-menu-backdrop"></div>');
@@ -69087,7 +69210,8 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     let sheetKey = '';
 
     const api = getDbLockAPI();
-    if (api && lockRowKey) {
+    const menuMode = inspectDatabaseTableAccess(api, getCore().ST?.getContext?.()).mode;
+    if (menuMode === 'ordinary' && api && lockRowKey) {
       sheetKey = getSheetKeyByTableName(tableName);
       if (sheetKey) {
         rowIndex = findRowIndexByPrimaryKey(sheetKey, tableName, lockRowKey);
@@ -69119,7 +69243,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
     // 构建锁定菜单项
     let lockMenuHtml = '';
-    if (lockRowKey) {
+    if (menuMode === 'ordinary' && lockRowKey) {
       lockMenuHtml = '<div class="acu-cell-menu-separator"></div>';
 
       // 单元格锁定选项：当前单元格被锁定时显示"解锁"，否则显示"锁定"
@@ -69156,6 +69280,10 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         `);
     $('body').append(menu);
 
+    if (menuMode !== 'ordinary') {
+      menu.find('#act-edit, #act-edit-card, #act-insert, #act-delete, #act-undo')
+        .prop('disabled', true).attr('title', databaseReadOnlyMessage(menuMode));
+    }
     // 稳健的坐标计算
     const winWidth = $(window).width();
     const winHeight = $(window).height();
@@ -69192,11 +69320,20 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     };
     backdrop.on('click', closeAll);
     menu.find('#act-close').click(closeAll);
+    const canChangeLock = () => {
+      try { assertOrigin(); assertDatabaseTableWritable(api); return true; }
+      catch (error) {
+        window.toastr?.warning(getRuntimeErrorMessage(error));
+        closeAll();
+        return false;
+      }
+    };
     // 锁定字段
     // [修复] colIdx 是包含行号列的索引，数据库的 colIndex 不包含行号列，需要 -1
     const dbColIndex = colIdx - 1;
     menu.find('#act-lock-field').click(e => {
       e.stopPropagation();
+      if (!canChangeLock()) return;
       if (lockRowKey && currentHeader) {
         if (api && sheetKey && rowIndex !== null && rowIndex !== -1 && dbColIndex >= 0) {
           api.lockTableCell(sheetKey, rowIndex, dbColIndex, true);
@@ -69216,6 +69353,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     // 解锁字段
     menu.find('#act-unlock-field').click(e => {
       e.stopPropagation();
+      if (!canChangeLock()) return;
       if (lockRowKey && currentHeader) {
         if (api && sheetKey && rowIndex !== null && rowIndex !== -1 && dbColIndex >= 0) {
           api.lockTableCell(sheetKey, rowIndex, dbColIndex, false);
@@ -69235,6 +69373,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     // 锁定整行
     menu.find('#act-lock-row').click(e => {
       e.stopPropagation();
+      if (!canChangeLock()) return;
       if (lockRowKey) {
         if (api && sheetKey && rowIndex !== null && rowIndex !== -1) {
           api.lockTableRow(sheetKey, rowIndex, true);
@@ -69250,6 +69389,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     // 解锁整行
     menu.find('#act-unlock-row').click(e => {
       e.stopPropagation();
+      if (!canChangeLock()) return;
       if (lockRowKey) {
         if (api && sheetKey && rowIndex !== null && rowIndex !== -1) {
           // [改进] 解锁整行时，同时清除该行的所有单元格锁定
@@ -69707,6 +69847,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     // 点击遮罩层也可以关闭
     setupOverlayClose(dialog, 'acu-edit-overlay', () => dialog.remove());
 
+    guardTableDialog(dialog, '#dlg-save');
     dialog.find('#dlg-save').click(() => {
       onSave(dialog.find('textarea').val());
       dialog.remove();
@@ -70007,7 +70148,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       console.info('[DICE]注册 SillyTavern 事件监听器...');
       const events = window.SillyTavern.eventTypes;
       const source = window.SillyTavern.eventSource;
-      const triggers = [events.CHAT_CHANGED, events.MESSAGE_SWIPED, events.MESSAGE_DELETED, events.MESSAGE_UPDATED];
+      const triggers = [events.CHAT_CHANGED, events.MESSAGE_DELETED, events.MESSAGE_UPDATED];
 
       // 确保只创建一次处理函数
       if (!_boundRenderHandler) {
@@ -70030,22 +70171,35 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       if (window._acuBoundChatChangeHandler && events.CHAT_CHANGED) {
         source.removeListener(events.CHAT_CHANGED, window._acuBoundChatChangeHandler);
       }
-      window._acuBoundChatChangeHandler = () => {
+      const invalidateTableView = (swiped: boolean) => {
           databaseWriteEpoch += 1;
           $('.acu-confirm-overlay').find('#confirm-cancel').trigger('click');
+          for (const selector of ['.acu-system-confirm-cancel', '.acu-system-input-cancel', '.acu-gacha-confirm-cancel', '.acu-gacha-name-cancel']) {
+            $(selector).first().trigger('click');
+          }
+          $('#smart-fix-cancel').closest('.acu-edit-overlay').remove();
+          closeInventoryVisualization();
+          closeGachaVisualization();
+          $('[data-acu-table-editor], .acu-inventory-edit-overlay, .acu-inventory-gift-overlay, .acu-gacha-settings-overlay, .acu-gacha-catalog-dialog-overlay, .acu-gacha-item-editor-overlay, .acu-gacha-shard-confirm-overlay, .acu-cell-menu, .acu-menu-backdrop, .acu-preview-overlay').remove();
           const cancelledEffects = [...effectRunControllers].reduce((count, controller) => count + controller.cancel(), 0);
           effectRunControllers.clear();
           $('.acu-dice-panel, .acu-dice-overlay, .acu-contest-panel, .acu-contest-overlay, .acu-burner-overlay').remove();
-          if (cancelledEffects > 0 && window.toastr) window.toastr.info(`聊天已切换，已取消 ${cancelledEffects} 个待执行效果`);
+          if (cancelledEffects > 0 && window.toastr) window.toastr.info(`${swiped ? '候选回复' : '聊天'}已切换，已取消 ${cancelledEffects} 个待执行效果`);
           lastAutoRegexTransformKey = '';
-          console.info('[DICE]聊天切换事件触发，清理缓存并重新渲染');
           cachedRawData = null;
+          clearPendingDeletions();
+          if (swiped) Store.set(STORAGE_KEY_LAST_SNAPSHOT, null);
           tablePageStates = {};
           tableSearchStates = {};
           tableScrollStates = {};
           hasUnsavedChanges = false;
           currentDiffMap.clear();
           if (window.acuModifiedSet) window.acuModifiedSet.clear();
+          $(DICE_ROOT_SELECTOR).remove();
+      };
+      window._acuBoundChatChangeHandler = () => {
+          waitingForSwipeTable = false;
+          invalidateTableView(false);
           // 清除变量面板缓存，避免不同聊天间模式/数据串线
           try {
             if (typeof MvuModule?.clearCache === 'function') {
@@ -70059,6 +70213,31 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
           scheduleCharacterDiceProfileDetection(900);
       };
       const _boundChatChangeHandler = window._acuBoundChatChangeHandler;
+      if (events.MESSAGE_SWIPED) {
+        window._acuUnbindSwipeTransition?.();
+        const start = () => {
+          swipeTransitions += 1;
+          waitingForSwipeTable = isInitialized && typeof getCore().getDB()?.registerTableUpdateCallback === 'function';
+          invalidateTableView(true);
+        };
+        const finish = () => {
+          swipeTransitions = Math.max(0, swipeTransitions - 1);
+          if (swipeTransitions === 0) {
+            const epoch = databaseWriteEpoch;
+            if (waitingForSwipeTable) setTimeout(() => recoverSwipeView(epoch), 3500);
+            renderInterface();
+          }
+        };
+        // 迟注册的数据库监听器可能排在 finish 之后。写入还须等待公开表更新通知和宿主 Swipe 完成。
+        try { source.makeFirst(events.MESSAGE_SWIPED, start); }
+        catch { source.on(events.MESSAGE_SWIPED, start); }
+        try { source.makeLast(events.MESSAGE_SWIPED, finish); }
+        catch { source.on(events.MESSAGE_SWIPED, finish); }
+        window._acuUnbindSwipeTransition = () => {
+          source.removeListener(events.MESSAGE_SWIPED, start);
+          source.removeListener(events.MESSAGE_SWIPED, finish);
+        };
+      }
       if (!window._acuBoundDialogueIndentHandler) {
         window._acuBoundDialogueIndentHandler = () => {
           scheduleDialogueIndentRender();
@@ -70694,6 +70873,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     $(window)
       .off('beforeunload.acu pagehide.acu')
       .on('beforeunload.acu pagehide.acu', () => {
+        tableModeObserver.dispose();
         try {
           void flushGachaHeartbeatProgress(true);
           if (gachaHeartbeatTimer) {

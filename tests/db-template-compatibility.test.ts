@@ -9,12 +9,13 @@ import { parseImportedTemplateData_ACU } from '../../src/service/template/templa
 import { reconcileChatTemplate_ACU } from '../../src/service/template/chat-template-reconciler';
 import { parseDDLTableName } from '../../src/shared/ddl-utils';
 import { detectPhysicalTableNameCollisions_ACU, resolvePhysicalTableName_ACU } from '../../src/shared/sheet-identity';
+import * as databaseSheetIdentity from '../../src/shared/sheet-identity';
 
 // Place this test in the database's tests/integration directory. The frontend
 // directory is explicit so the test can be run from any pair of checkouts.
 const frontendRoot = process.env.DICE_FRONTEND_ROOT || resolve(process.cwd(), '../Tavern-Frontend');
 const frontendUrl = pathToFileURL(join(frontendRoot, 'src/骰子系统/table-template-requirements.ts')).href;
-const { buildTableTemplateAppendRepairPlan, createBuiltinTableTemplateRequirementPreset, resolveDatabase136PhysicalName } = await import(/* @vite-ignore */ frontendUrl);
+const { buildTableTemplateAppendRepairPlan, createBuiltinTableTemplateRequirementPreset, resolveDatabase136PhysicalName, matchesImportedTemplate } = await import(/* @vite-ignore */ frontendUrl);
 const legacyRaw = readFileSync(join(frontendRoot, 'tests/fixtures/legacy-dice-template.json'), 'utf8');
 const variants = [
   { name: '数据库默认', raw: readFileSync(join(frontendRoot, 'assets/templates/database-default-1.3.6.json'), 'utf8'), kind: 'database-default' },
@@ -23,6 +24,34 @@ const variants = [
 ];
 
 describe('骰子模板新增表与数据库 1.3.6 导入契约', () => {
+  const prepareStableKeys = (databaseSheetIdentity as Record<string, any>).prepareStableSheetIdentities_ACU;
+  it.skipIf(typeof prepareStableKeys !== 'function')('回读接受真实数据库对默认 8 表和 v4.5 的稳定编号，能识别之后的内容编辑', () => {
+    for (const variant of variants.slice(0, 2)) {
+      const requested = parseImportedTemplateData_ACU(JSON.parse(variant.raw)).templateObj;
+      const normalized = prepareStableKeys(requested);
+      expect(normalized.diagnostics).toEqual([]);
+      expect(matchesImportedTemplate(requested, normalized.data, {})).toBe(true);
+      const key = Object.keys(normalized.data).find(key => key.startsWith('sheet_'))!;
+      normalized.data[key].sourceData.note += '他人后来补写的规则';
+      expect(matchesImportedTemplate(requested, normalized.data, {})).toBe(false);
+    }
+  });
+  it.skipIf(typeof prepareStableKeys !== 'function')('修改已有角色表说明后，真实协调器只重绑该表声明中的物理名', async () => {
+    const baseline = prepareStableKeys(parseImportedTemplateData_ACU(JSON.parse(variants[0].raw)).templateObj).data;
+    const key = Object.keys(baseline).find(key => baseline[key].name === '重要角色表')!;
+    const requested = structuredClone(baseline);
+    requested[key].sourceData.note += '\n合成说明';
+    const result = await reconcileChatTemplate_ACU({
+      baselineData: baseline, templateData: requested, storageMode: 'native', destructiveChangeConfirmed: false,
+    });
+    expect(result.blockers).toEqual([]);
+    const rebound = result.candidateData[key].sourceData.ddl;
+    expect(rebound).not.toBe(requested[key].sourceData.ddl);
+    expect(parseDDLTableName(rebound)).toBe(key);
+    expect(matchesImportedTemplate(requested, result.candidateData, baseline)).toBe(true);
+    result.candidateData[key].sourceData.ddl += ' -- 新注释';
+    expect(matchesImportedTemplate(requested, result.candidateData, baseline)).toBe(false);
+  });
   it('前端物理名解析与原版数据库的中英文、符号、长度和回退规则一致', () => {
     const samples: Array<[unknown, string]> = [
       ['物品表', 'sheet_item'], ['物品标', 'sheet_other'], ['重庆銀行', 'sheet_bank'],

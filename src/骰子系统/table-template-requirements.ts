@@ -190,6 +190,61 @@ export const resolveDatabase136PhysicalName = (displayName: unknown, sheetKey: s
   return result.slice(0, 48) || 'table_sheet';
 };
 
+// 只对 JSON 对象的键排序；行、列、别名顺序和每个持久字段仍逐值核对。
+export const templateFingerprint = (template: unknown): string => JSON.stringify(template, (_key, value) =>
+  isRecord(value) ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+
+export const matchesImportedTemplate = (
+  requested: Record<string, unknown>, actual: Record<string, unknown>, previous: Record<string, unknown>,
+): boolean => {
+  const actualFingerprint = templateFingerprint(actual);
+  if (templateFingerprint(requested) === actualFingerprint) return true;
+  const expected = cloneTemplateValue(requested);
+  const sheetKeys = Object.keys(expected).filter(key => key.startsWith('sheet_'));
+  if (!sheetKeys.length || !isRecord(expected.mate) || expected.mate.type !== 'chatSheets') return false;
+  const migrateConfig = expected.mate.updateConfigUiSentinel !== -1 && isRecord(actual.mate) && actual.mate.updateConfigUiSentinel === -1;
+  if (migrateConfig) expected.mate.updateConfigUiSentinel = -1;
+  for (const key of sheetKeys) {
+    const sheet = expected[key];
+    if (!isRecord(sheet) || typeof sheet.name !== 'string') return false;
+    if (migrateConfig && isRecord(sheet.updateConfig)) {
+      sheet.updateConfig.uiSentinel = -1;
+      for (const field of ['contextDepth', 'updateFrequency', 'batchSize', 'skipFloors']) {
+        if (sheet.updateConfig[field] === 0) sheet.updateConfig[field] = -1;
+      }
+    }
+    if (hasOwn(actual, key)) continue;
+    const matches = Object.entries(actual).filter(([k, value]) => k.startsWith('sheet_') && isRecord(value) && value.name === sheet.name);
+    if (matches.length !== 1) return false;
+    const [nextKey, target] = matches[0];
+    const previousSheet = previous[nextKey];
+    // 新聊天按表名分配稳定 key；已有聊天也可沿用这张同名表在提交前已经具有的 key。
+    if (nextKey !== `sheet_${toDatabase136Slug(sheet.name)}` && !(isRecord(previousSheet) && previousSheet.name === sheet.name)) return false;
+    if (hasOwn(expected, nextKey) || !isRecord(target) || target.uid !== nextKey || !isRecord(sheet.sourceData)) return false;
+    const aliases = sheet.sourceData.tableAliases ?? [];
+    if (!Array.isArray(aliases) || !aliases.every(alias => typeof alias === 'string') || typeof sheet.uid !== 'string') return false;
+    const displaced = [key, sheet.uid].filter(alias => alias !== nextKey);
+    sheet.sourceData.tableAliases = [...new Set([...aliases, ...displaced])];
+    sheet.uid = nextKey;
+    delete expected[key];
+    expected[nextKey] = sheet;
+  }
+  // 1.4.3 会把已有表的 CREATE TABLE 名字改为聊天里的表 key，SQL 其余部分须逐字一致。
+  for (const [key, previousSheet] of Object.entries(previous)) {
+    if (!/^sheet_[A-Za-z0-9_]+$/.test(key) || !isRecord(previousSheet)) continue;
+    const sheet = expected[key];
+    const target = actual[key];
+    if (!isRecord(sheet) || sheet.name !== previousSheet.name || !isRecord(sheet.sourceData) ||
+        !isRecord(target) || !isRecord(target.sourceData)) continue;
+    const ddl = sheet.sourceData.ddl;
+    if (typeof ddl !== 'string' || ddl === target.sourceData.ddl) continue;
+    const declaration = /^(\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)[A-Za-z_][A-Za-z0-9_]*(?=\s*\()/i;
+    const rebound = ddl.replace(declaration, (_match, prefix) => prefix + key);
+    if (rebound === target.sourceData.ddl) sheet.sourceData.ddl = rebound;
+  }
+  return templateFingerprint(expected) === actualFingerprint;
+};
+
 const normalizeHeaderText = (value: unknown): string => normalizeTemplateText(value).replace(/\s+/g, '');
 const normalizeHeaderLookupText = (value: unknown): string =>
   normalizeHeaderText(value)

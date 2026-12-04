@@ -4,11 +4,29 @@ type ContextApi = {
   getTableHistoryContext?: () => unknown;
 };
 
+// 原生 Swipe 切换末楼回复时，宿主可能已经换了 swipe_id，而后续异步事件监听器尚未运行。
+// 只记录操作开始时的那一楼，普通追加消息不应取消一个仍属于原候选的操作。
+export const captureSwipeCandidate = (getChat?: () => unknown): (() => boolean) => {
+  const chat = getChat?.();
+  if (!Array.isArray(chat)) return () => true;
+  const index = chat.length - 1;
+  const message = chat[index];
+  if (!message || message.is_user) return () => true;
+  const swipeId = message.swipe_id ?? 0;
+  return () => {
+    const current = getChat?.();
+    const floor = Array.isArray(current) ? current[index] : undefined;
+    return Boolean(floor && !floor.is_user && (floor.swipe_id ?? 0) === swipeId);
+  };
+};
+
 // 只使用数据库 1.3.6 的公开上下文 API；空 isolationKey 也是有效环境。
 export const bindCrudWriteContext = <T extends ContextApi>(
   api: T,
   getCurrentApi: () => unknown,
   getEpoch: () => number,
+  getChat?: () => unknown,
+  assertWritable?: () => void,
 ): T & { assertCurrent: () => void } => {
   const fingerprint = (): string => {
     const context = api.getTableHistoryContext?.() as Record<string, unknown> | undefined;
@@ -23,9 +41,13 @@ export const bindCrudWriteContext = <T extends ContextApi>(
   };
   const origin = fingerprint();
   const epoch = getEpoch();
+  const sameCandidate = captureSwipeCandidate(getChat);
   const assertCurrent = (): void => {
-    if (getCurrentApi() !== api || getEpoch() !== epoch || fingerprint() !== origin) {
+    if (getCurrentApi() !== api || fingerprint() !== origin) {
       throw new Error('聊天或数据库隔离环境已切换，已停止剩余写入；先前操作可能已部分保存，请回到原聊天核对。');
+    }
+    if (!sameCandidate() || getEpoch() !== epoch) {
+      throw new Error('聊天或候选回复已切换，已停止剩余写入；请回到原候选核对已经提交的操作。');
     }
   };
   const bound = Object.create(api);
@@ -35,10 +57,12 @@ export const bindCrudWriteContext = <T extends ContextApi>(
     if (typeof method !== 'function') continue;
     bound[name] = async (...args: unknown[]) => {
       assertCurrent();
+      if (name !== 'exportTableSnapshotsAtMessages') assertWritable?.();
       // 原版 1.3.6 的公开 CRUD 没有 expectedChat/取消参数；前后检查只能
       // 阻止后续调用，不能原子取消已进入数据库内部的调用。
       const result = await method.apply(api, args);
       assertCurrent();
+      if (name !== 'exportTableSnapshotsAtMessages') assertWritable?.();
       return result;
     };
   }
@@ -47,6 +71,7 @@ export const bindCrudWriteContext = <T extends ContextApi>(
     if (typeof method !== 'function') continue;
     bound[name] = (...args: unknown[]) => {
       assertCurrent();
+      if (name === '_notifyTableUpdate') assertWritable?.();
       return method.apply(api, args);
     };
   }

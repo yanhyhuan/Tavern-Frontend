@@ -4,20 +4,16 @@ async page => {
   const origin = new URL(page.url()).origin;
   const results = [];
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
-  const closeTour = async () => {
-    const button = page.getByRole('button', { name: '关闭教程' });
-    if (await button.isVisible().catch(() => false)) await button.click();
-  };
   const inspect = async (name, width, height, positionMode = 'fixed') => {
     await page.goto(`${origin}/?mode=manual`, { waitUntil: 'networkidle' });
     await page.evaluate(mode => {
       localStorage.clear();
+      localStorage.setItem('acu_tutorial_state_v1', JSON.stringify({ disabled: true }));
       localStorage.setItem('acu_ui_config_v19', JSON.stringify({ positionMode: mode, layout: 'horizontal' }));
     }, positionMode);
     await page.setViewportSize({ width, height });
     await page.goto(`${origin}/?fixture=default8`, { waitUntil: 'networkidle' });
     await page.waitForFunction(() => window[Symbol.for('acu.dice.compat.extension')]?.status === 'running');
-    await closeTour();
     await page.getByRole('button', { name: '打开重要角色表' }).click();
     await page.waitForTimeout(250);
     await page.screenshot({ path: `.work/responsive/after-${name}.png`, fullPage: true });

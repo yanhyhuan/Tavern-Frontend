@@ -7,14 +7,18 @@ const Module = require('node:module');
 const ts = require('typescript');
 
 const root = path.resolve(__dirname, '..');
-const file = path.join(root, 'src/骰子系统/database-default-presets.ts');
-const loaded = new Module(file, module);
-loaded.filename = file;
-loaded.paths = module.paths;
-loaded._compile(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText, file);
-const { createDatabaseDefaultValidationRules, hasDatabaseDefaultBag, formatBagRewardDescription, readBagRewardQuality, createDatabaseLocationView } = loaded.exports;
+function loadModule(name) {
+  const file = path.join(root, 'src/骰子系统', name);
+  const loaded = new Module(file, module);
+  loaded.filename = file;
+  loaded.paths = module.paths;
+  loaded._compile(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, file);
+  return loaded.exports;
+}
+const { createDatabaseDefaultValidationRules, hasDatabaseDefaultBag, formatBagRewardDescription, readBagRewardQuality, createDatabaseLocationView } = loadModule('database-default-presets.ts');
+const { requireWritableDatabaseTable } = loadModule('database-table-access.ts');
 const template = JSON.parse(fs.readFileSync(path.join(root, 'assets/templates/database-default-1.3.6.json'), 'utf8'));
 const sourceText = fs.readFileSync(path.join(root, 'src/骰子系统/index.ts'), 'utf8');
 const source = ts.createSourceFile('index.ts', sourceText, ts.ScriptTarget.Latest, true);
@@ -197,8 +201,17 @@ test('message review baselines and reward saves retain the shared sheet predicat
   const writes = [];
   const state = { synthetic: true };
   const savedStates = [];
+  const identity = { version: 1, chatId: 'fixture', characterId: 1, groupId: null, isolationKey: '' };
+  const host = { ...identity, chat: [{ mes: '合成开场' }] };
+  const db = { getTableHistoryContext: () => identity, zeroLayer: { subscribe(listener) {
+    listener({ kind: 'snapshot' }); return () => {};
+  } } };
+  const getCore = () => ({ getDB: () => db, ST: { getContext: () => host } });
+  const assertDatabaseTableWritable = initializer('assertDatabaseTableWritable', {
+    getCore, requireWritableDatabaseTable, getDatabaseWriteEpoch: () => 0, activeSaveContext: null,
+  });
   const saveReward = initializer('persistRawDataWithGacha', {
-    hasSheetKeys,
+    hasSheetKeys, getCore, assertDatabaseTableWritable,
     performSaveDataOnly: async (value, keys) => writes.push({ value, keys }),
     assertSaveStoredGachaStateSnapshot: value => savedStates.push(value),
   });
@@ -209,7 +222,22 @@ test('message review baselines and reward saves retain the shared sheet predicat
   assert.equal(writes[0].keys[0], key);
   assert.equal(savedStates[0], state);
   await assert.rejects(saveReward({}, [key], state), /缺少有效工作表/);
+  host.chat[0]._acu_zero_layer_v1 = {};
+  await assert.rejects(saveReward(data, [key], state), /当前分支的表格只读/);
+  await assert.rejects(saveReward(data, [], state), /当前分支的表格只读/);
+  let walletReads = 0;
+  const draw = initializer('performGachaDraw', {
+    getCore, assertDatabaseTableWritable, getTableData: () => data, runInSaveQueue: task => task(),
+    ensureGachaCatalogLoaded: async () => {}, getGachaState: () => { walletReads++; },
+    GACHA_DRAW_COST_SINGLE: 1, GACHA_DRAW_COST_TEN: 10, getRuntimeErrorMessage: err => err.message,
+    showGachaSaveError() {},
+  });
+  const reward = await draw(10);
+  assert.equal(reward.success, false);
+  assert.match(reward.error, /当前分支的表格只读/);
+  assert.equal(walletReads, 0);
   assert.equal(writes.length, 1);
+  assert.equal(savedStates.length, 1);
   assert.equal(JSON.stringify(data), before);
 });
 
@@ -227,7 +255,12 @@ test('concurrent shop opens create one overlay and a pending chat switch cancels
     throw new Error(`Unexpected synthetic selector: ${selector}`);
   };
   const open = initializer('showGachaVisualization', {
-    getCore: () => ({ $ }), getCurrentContextFingerprint: () => context,
+    getCore: () => ({ $ }),
+    captureTableView: () => {
+      const origin = context;
+      return () => { if (context !== origin) throw new Error('聊天已切换'); };
+    },
+    tableViewStillOpen: initializer('tableViewStillOpen'),
     closeInventoryVisualization() {}, closeGachaVisualization: () => { overlays.length = 0; },
     cachedRawData: template, ensureGachaCatalogLoaded: () => ready,
     getConfig: () => ({ theme: 'native' }), renderGachaPanelHtml: () => 'synthetic shop',
