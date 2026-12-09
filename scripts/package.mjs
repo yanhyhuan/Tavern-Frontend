@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { getBuildInputHash } from './build-inputs.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const version = 'V1.0.2';
+const version = 'V1.0.3';
 const releaseRoot = path.join(root, 'release');
 const stage = path.join(releaseRoot, version, 'Tavern-Frontend');
 const archive = path.join(releaseRoot, `Tavern-Frontend-${version}.zip`);
@@ -31,7 +31,7 @@ async function walk(directory, prefix = '') {
 }
 
 const manifest = JSON.parse(await readFile(path.join(root, 'manifest.json'), 'utf8'));
-if (manifest.version !== '1.0.2' || manifest.dice_patch_version !== version) throw new Error('版本不一致');
+if (manifest.version !== '1.0.3' || manifest.dice_patch_version !== version) throw new Error('版本不一致');
 if (!(await readFile(path.join(root, 'dice.js'), 'utf8')).startsWith(`/*! Tavern Frontend ${version};`)) {
   throw new Error('请先执行 pnpm build，不能打包旧 bundle');
 }
@@ -86,7 +86,7 @@ await writeFile(path.join(stage, 'release-manifest.json'), `${JSON.stringify({
   name: 'Tavern Frontend', extensionName: '数据库 骰子系统', version,
   buildInputHash: built.inputHash,
   upstream: { repository: 'jerryzmtz/my-tavern-scripts', tag: 'v6.32', commit: '0b8bf2498d066a20d26e0418e3eec50d8bb04368' },
-  databaseReference: { repository: 'AlbusKen/shujuku', tag: 'naiv1.4.3', commit: '4a18861b9833cde5058f73b8161c4870d777ee9c', modified: false },
+  databaseReference: { repository: 'AlbusKen/shujuku', tag: 'naiv2.1.3', commit: 'ce2244232839dbabbc1bbb5d8e9da96e243b21b9', modified: false },
   sha256: hashes,
 }, null, 2)}\n`, 'utf8');
 await writeFile(path.join(stage, 'SHA256SUMS.txt'), `${Object.entries(hashes).map(([file, hash]) => `${hash}  ${file}`).join('\n')}\n`, 'utf8');

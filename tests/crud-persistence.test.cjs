@@ -146,6 +146,54 @@ function harness(options = {}) {
     reopen: () => { runtime = clone(persisted); return clone(runtime); }, disk: () => clone(persisted) };
 }
 
+function aliasedReplay(mutateReplay = () => {}) {
+  const h = harness();
+  const oldKey = 'sheet_NcBlYRH5';
+  h.mutate(data => { data.sheet_jue_se.sourceData.tableAliases = [oldKey]; });
+  const read = h.api.exportTableSnapshotsAtMessages;
+  h.api.exportTableSnapshotsAtMessages = async indices => {
+    const history = await read(indices);
+    for (const { data } of history.snapshots) {
+      data[oldKey] = { ...data.sheet_jue_se, uid: oldKey };
+      delete data[oldKey].sourceData.tableAliases;
+      delete data.sheet_jue_se;
+      mutateReplay(data, oldKey);
+    }
+    return history;
+  };
+  const before = h.before();
+  const desired = clone(before);
+  desired.sheet_jue_se.content[1][2] = '新值';
+  return { h, save: () => h.sandbox.runSave(before, desired, ['sheet_jue_se']) };
+}
+
+test('2.1.3 历史复用显式旧编号，目标、非目标及重开值分别核对', async () => {
+  const { h, save } = aliasedReplay();
+  const restored = await save();
+  assert.deepEqual(restored.sheet_jue_se.content, h.reopen().sheet_jue_se.content);
+  assert.equal(restored.sheet_jue_se.content[1][2], '新值');
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.stats.hostVerifications, 1);
+  assert.equal(h.stats.replays, 1);
+});
+
+test('历史别名碰撞、冒用 UID、同名无别名、结构或非目标值变化时拒绝确认', async () => {
+  for (const [mutate, expected] of [
+    [(data, key) => { data.sheet_other.sourceData.tableAliases = ['sheet_jue_se']; }, /唯一/],
+    [(data, key) => { data[key].uid = 'sheet_forged'; }, /历史身份/],
+    [(data, key) => { data.sheet_new = { ...data[key], uid: 'sheet_new' }; delete data[key]; }, /唯一/],
+    [(data, key) => { data[key].sourceData.ddl += ' -- changed'; }, /结构/],
+    [(data, key) => { data[key].content[0][1] = '其他表头'; }, /结构/],
+    [(data, key) => { data[key].content[1][2] = '旧值'; }, /目标单元格/],
+    [(data, key) => { data[key].content[2][1] = '其它行已变'; }, /未修改的单元格/],
+    [data => { data.sheet_other.content[1][1] = '其它表已变'; }, /未修改的表/],
+    [data => { delete data.sheet_other; }, /表格集合/],
+  ]) {
+    const { save } = aliasedReplay(mutate);
+    await assert.rejects(save(), expected);
+  }
+});
+
 test('regex saves only changed cells via public CRUD; simulated persisted reload retains stable identity and other tables', async () => {
   const h = harness();
   const before = h.before();
@@ -365,6 +413,30 @@ test('旧宿主缺少候选状态且数据库一直未发通知时，说明如�
   h.sandbox.recoverSwipeView(0);
   assert.throws(() => h.sandbox.getWritableApi(), /正在切换/);
   assert.ok(h.logs.some(log => String(log.args[0]).includes('重新打开当前聊天')));
+});
+
+test('宿主已结束切换仍不能写旧候选表，重开后继续验证，数据库确认目标候选后才可写', async () => {
+  const h = harness({ hostSwipe: { state: () => 'none' } });
+  const floor = h.hostChat[0];
+  floor.mes = '候选 B';
+  floor.swipe_id = 1;
+  floor.TavernDB_ACU_NativeSwipeState = { '': {
+    version: 2, activeBody: '候选 A', activeFingerprint: 'fnv1a:a47be0cc', base: { 0: null },
+    entries: [{ body: '候选 A', frames: {} }, { body: '候选 B', frames: {} }],
+  } };
+  h.sandbox.waitForTable();
+  h.sandbox.recoverSwipeView(0);
+  assert.throws(() => h.sandbox.getWritableApi(), /候选回复.*只读/);
+  const before = h.before();
+  const desired = clone(before);
+  desired.sheet_jue_se.content[1][2] = '只给候选 B';
+  const reopened = harness();
+  reopened.hostChat[0] = clone(floor);
+  assert.throws(() => reopened.sandbox.runSave(before, desired, ['sheet_jue_se']), /候选回复.*只读/);
+  assert.equal(reopened.calls.length, 0);
+  reopened.hostChat[0].TavernDB_ACU_NativeSwipeState[''].activeBody = '候选 B';
+  await reopened.sandbox.runSave(before, desired, ['sheet_jue_se']);
+  assert.equal(reopened.calls.length, 1);
 });
 
 test('switch after awaited API prevents remaining writes, cache publication and success', async () => {

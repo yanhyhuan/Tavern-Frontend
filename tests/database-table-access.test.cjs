@@ -25,6 +25,93 @@ function carrier(host) {
 const failure = code => Object.assign(new Error(code), { code });
 const api = subscribe => ({ zeroLayer: { subscribe }, getTableHistoryContext: () => identity });
 
+test('当前隔离槽无归档时候选共享表；有归档时核对正文，重复、缺失或未加载的候选保持只读', () => {
+  const host = ordinaryHost();
+  const floor = host.chat[0];
+  Object.assign(floor, { swipe_id: 1, swipes: ['甲', '乙'], mes: '乙' });
+  const db = api(() => { throw new Error('普通聊天无需订阅'); });
+  assert.equal(inspect(db, host).mode, 'ordinary');
+  const binding = { version: 2, activeBody: '甲', base: { 0: null }, activeFingerprint: 'fnv1a:a47be0cc',
+    entries: [{ body: '甲', frames: {} }] };
+  floor.TavernDB_ACU_NativeSwipeState = { other: binding };
+  assert.equal(inspect(db, host).mode, 'ordinary');
+  floor.TavernDB_ACU_NativeSwipeState[''] = binding;
+  assert.equal(inspect(db, host).mode, 'swipe-unconfirmed');
+  Object.assign(floor, { swipe_id: 0, mes: '甲' });
+  assert.equal(inspect(db, host).mode, 'ordinary');
+  floor.swipes[1] = '甲';
+  assert.equal(inspect(db, host).mode, 'swipe-unconfirmed');
+  floor.swipes[1] = '乙';
+  floor.tt_swipe_cold = true;
+  assert.equal(inspect(db, host).mode, 'swipe-unconfirmed');
+  delete floor.tt_swipe_cold;
+  assert.equal(inspect(db, { ...host, chatId: '另一个聊天' }).mode, 'unconfirmed');
+});
+
+test('单候选绑定核对数据库保存的槽和正文指纹；多候选还须对上存储修订', () => {
+  const host = ordinaryHost();
+  const db = { getTableHistoryContext: () => identity };
+  const floor = host.chat[0];
+  Object.assign(floor, { mes: '甲', swipe_id: 0, swipes: ['甲', '乙'],
+    TavernDB_ACU_NativeSwipeState: { '': { version: 2, slot: 0, bodyFingerprint: 'fnv1a:45d6c3b5', head: 'r1' } },
+    TavernDB_ACU_IsolatedData: JSON.stringify({ '': { storageFrame: { version: 2, logEntries: [], headRevision: 'r1' } } }),
+  });
+  assert.doesNotThrow(() => writable(db, host));
+  Object.assign(floor, { swipe_id: 1, mes: '乙' });
+  assert.throws(() => writable(db, host), /候选回复.*只读/);
+  Object.assign(floor, { swipe_id: 0, mes: '甲' });
+  floor.TavernDB_ACU_IsolatedData = { '': { storageFrame: { version: 2, logEntries: [], headRevision: 'r2' } } };
+  assert.throws(() => writable(db, host), /候选回复.*只读/);
+  floor.swipes = ['甲'];
+  assert.doesNotThrow(() => writable(db, host));
+});
+
+test('旧 V1 归档核对当前隔离槽标签、各前序楼的指纹和可回滚基底', () => {
+  const db = { getTableHistoryContext: () => identity };
+  const tag = headRevision => ({ storageFrame: { version: 2, logEntries: [], headRevision } });
+  const seed = { is_user: true, TavernDB_ACU_IsolatedData: { '': tag('r0'), other: tag('other') } };
+  const active = tag('r-A');
+  const archive = { version: 1, activeBody: '甲', prefixFingerprint: 'fnv1a:e179cf0e',
+    entries: [{ body: '甲', tag: active }, { body: '乙', tag: tag('r-B') }] };
+  const tail = { is_user: false, swipe_id: 0, swipes: ['甲', '乙'], mes: '甲',
+    TavernDB_ACU_IsolatedData: JSON.stringify({ '': active }), TavernDB_ACU_NativeSwipeState: { '': archive } };
+  const host = { ...identity, chat: [seed, tail] };
+  assert.doesNotThrow(() => writable(db, host));
+  for (const damage of [
+    ([, floor]) => { floor.TavernDB_ACU_IsolatedData = { '': tag('r-B') }; },
+    ([first]) => { first.TavernDB_ACU_IsolatedData[''] = tag('new-prefix'); },
+    ([, floor]) => { floor.TavernDB_ACU_NativeSwipeState[''].entries[1].tag.storageFrame.version = 9; },
+    ([, floor]) => {
+      const activeTag = floor.TavernDB_ACU_NativeSwipeState[''].entries[0].tag;
+      activeTag.storageFrame.checkpoint = { kind: 'full', reason: 'compaction' };
+      floor.TavernDB_ACU_IsolatedData = { '': activeTag };
+    },
+  ]) {
+    const copy = structuredClone(host);
+    damage(copy.chat);
+    assert.equal(inspect(db, copy).mode, 'swipe-unconfirmed');
+  }
+});
+
+test('V2 正文相同时，缺归档基底、缺指纹或含错误楼层帧仍须只读', () => {
+  const host = ordinaryHost();
+  const db = { getTableHistoryContext: () => identity };
+  const archive = { version: 2, activeBody: '甲', activeFingerprint: 'fnv1a:a47be0cc',
+    base: { 0: null }, entries: [{ body: '甲', frames: {} }, { body: '乙', frames: { 0: null } }] };
+  Object.assign(host.chat[0], { swipe_id: 0, swipes: ['甲', '乙'], mes: '甲', TavernDB_ACU_NativeSwipeState: { '': archive } });
+  assert.doesNotThrow(() => writable(db, host));
+  for (const damage of [
+    value => { delete value.activeFingerprint; },
+    value => { delete value.base[0]; },
+    value => { value.entries[0].frames[3] = null; },
+    value => { value.entries[1].frames[0] = { storageFrame: { version: 2 } }; },
+  ]) {
+    const copy = structuredClone(host);
+    damage(copy.chat[0].TavernDB_ACU_NativeSwipeState['']);
+    assert.equal(inspect(db, copy).mode, 'swipe-unconfirmed');
+  }
+});
+
 test('旧库保留普通读写。新库的普通群聊和冷候选无需取得零层历史', () => {
   assert.doesNotThrow(() => writable({}));
   const host = ordinaryHost();

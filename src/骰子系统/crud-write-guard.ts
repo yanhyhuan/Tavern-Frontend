@@ -100,6 +100,40 @@ const rowsById = (sheet: any): Map<string, any[]> => {
 
 export type RegexCellChange = { sheetKey: string; rowId: string; colIndex: number; value: unknown };
 
+const sheetKeysOf = (data: TableData): string[] => Object.keys(data || {}).filter(key => key.startsWith('sheet_')).sort();
+
+/** SQLite 导出使用新 key，历史可保留旧 key。只为回放验证投影显式别名，不修改任一份数据。 */
+export const alignRegexReplaySheets = (runtime: TableData, replay: TableData): TableData => {
+  const runtimeKeys = sheetKeysOf(runtime);
+  const replayKeys = sheetKeysOf(replay);
+  if (replayKeys.length !== runtimeKeys.length) throw new Error('历史回放的表格集合与运行时不同。');
+  if (runtimeKeys.every((key, index) => key === replayKeys[index])) return replay;
+  const hasAlias = (sheet: any, key: string): boolean =>
+    Array.isArray(sheet?.sourceData?.tableAliases) && sheet.sourceData.tableAliases.includes(key);
+  const used = new Set<string>();
+  const aligned: TableData = {};
+  for (const key of runtimeKeys) {
+    const original = runtime[key];
+    const matches = replayKeys.filter(oldKey => key === oldKey || hasAlias(original, oldKey) || hasAlias(replay[oldKey], key));
+    if (matches.length !== 1 || used.has(matches[0])) {
+      throw new Error(`表“${original?.name || key}”缺少唯一的历史编号或别名，不能确认正则保存成功。`);
+    }
+    const [oldKey] = matches;
+    used.add(oldKey);
+    const historical = replay[oldKey];
+    if (key === oldKey) { aligned[key] = historical; continue; }
+    const name = original?.name;
+    if (original?.uid !== key || historical?.uid !== oldKey || typeof name !== 'string' || !name.trim() ||
+        historical.name !== name || runtimeKeys.some(other => other !== key && runtime[other]?.name === name) ||
+        replayKeys.some(other => other !== oldKey && replay[other]?.name === name)) {
+      throw new Error(`表“${name || key}”的历史身份不一致或重名，不能确认正则保存成功。`);
+    }
+    // 只替换已证实互为别名的标识。表头、DDL、所有行和列仍交给同一套完整性检查。
+    aligned[key] = { ...historical, uid: key };
+  }
+  return aligned;
+};
+
 // 原版 CRUD 在内部等待后才选择行；除目标值外，还必须核对未修改的数据。
 // 这只能发现并发副作用，不能原子取消或回滚已进入原版 API 的调用。
 export const assertRegexScopeUnchanged = (
@@ -107,9 +141,8 @@ export const assertRegexScopeUnchanged = (
   actual: TableData,
   changes: RegexCellChange[],
 ): void => {
-  const keys = (data: TableData): string[] => Object.keys(data || {}).filter(key => key.startsWith('sheet_')).sort();
-  const sheetKeys = keys(before);
-  if (JSON.stringify(sheetKeys) !== JSON.stringify(keys(actual))) {
+  const sheetKeys = sheetKeysOf(before);
+  if (JSON.stringify(sheetKeys) !== JSON.stringify(sheetKeysOf(actual))) {
     throw new Error('正则保存期间表格集合已变化，不能确认保存成功。');
   }
   for (const key of sheetKeys) {

@@ -2,11 +2,12 @@
 /* Modified by yanhyhuan on 2026-11-06: Tavern Frontend V1.0.1 database-template, public-CRUD and extension compatibility. Upstream: jerryzmtz/my-tavern-scripts v6.32; see LICENSE. */
 import { ELEMENT_EMOJI_MAP, LOCATION_EMOJI_MAP, RELATION_ICON_MAP } from './emoji-maps';
 import { MAIN_STYLES } from './styles';
-import { bindCrudWriteContext, captureSwipeCandidate, prepareRegexCellChanges, countVerifiedRegexChanges, assertRegexScopeUnchanged } from './crud-write-guard';
+import { alignRegexReplaySheets, bindCrudWriteContext, captureSwipeCandidate, prepareRegexCellChanges, countVerifiedRegexChanges, assertRegexScopeUnchanged } from './crud-write-guard';
 import { verifyHostChatPersistence } from './host-persistence-verifier';
 import { createChatAttributeStore, getChatAttributeIdentity, normalizeChatAttributeScope, type ChatAttributeBinding, type ChatAttributeIdentity } from './chat-attributes';
 import { setDatabaseToastMute } from './database-toast-mute';
 import { createTableModeObserver, databaseReadOnlyMessage, inspectDatabaseTableAccess, requireWritableDatabaseTable } from './database-table-access';
+import { installZeroLayerTurns, prepareZeroLayerDiceInput, usesZeroLayerSend } from './zero-layer-turns';
 import { showActionableErrorToast } from './actionable-error-toast';
 import { TUTORIAL_SCOPE_LIST, createTutorialModule, type TutorialModule, type TutorialScope } from './tutorial';
 import { createDialogueIndentRenderer, normalizeDialogueIndentStrategy } from './dialogue-indent-renderer';
@@ -300,6 +301,7 @@ import {
    * @returns 执行结果数组
    */
   async function executeEffects(pendingCtx: PendingEffectContext): Promise<EffectResult[]> {
+    assertDatabaseTableWritable(getCore().getDB());
     const results: EffectResult[] = [];
     const { preset, matchedOutcome, context } = pendingCtx;
     const binding = requireChatAttributeBinding(pendingCtx.scopeBinding);
@@ -1605,11 +1607,14 @@ import {
     _acuOriginalTextareaText?: string | null;
     _acuOriginalActionText?: string | null;
     _acuHasDiceData?: boolean;
+    _acuDiceScope?: object;
     _acuValueIntercepted?: boolean;
     _acuHumanInputTrackingBound?: boolean;
   };
 
   const DICE_RESULT_PLACEHOLDER = '[投骰结果已隐藏]';
+  let composerDiceScope = {};
+  const invalidateComposerDiceScope = () => { composerDiceScope = {}; };
   const createMetaCheckResultRegex = () => /<meta:检定结果>[\s\S]*?<\/meta:检定结果>/g;
   const createDiceResultPlaceholderRegex = () => /\[投骰结果已隐藏\]/g;
 
@@ -1685,8 +1690,9 @@ import {
   const resolveTextareaTextWithHiddenDice = (
     textarea: AcuDiceTextareaElement,
     visibleText = readTextareaVisibleValue(textarea),
-  ): string =>
-    composeTextareaTextWithHiddenDice(visibleText, readStoredTextareaDiceText(textarea), readStoredLatestDiceText(textarea));
+  ): string => textarea._acuDiceScope === composerDiceScope
+    ? composeTextareaTextWithHiddenDice(visibleText, readStoredTextareaDiceText(textarea), readStoredLatestDiceText(textarea))
+    : visibleText;
 
   const clearTextareaDiceCache = (textarea: AcuDiceTextareaElement) => {
     try {
@@ -1717,6 +1723,7 @@ import {
       // DOM fields below are the hot path for the value getter
     }
     textarea._acuOriginalTextareaText = realText;
+    textarea._acuDiceScope = composerDiceScope;
     textarea._acuOriginalDiceText = latestText;
     textarea._acuHasDiceData = true;
   };
@@ -1814,6 +1821,7 @@ import {
   };
 
   const capturePendingHumanInputSnapshot = (rawText?: unknown, systemActionText?: unknown) => {
+    if (usesLogicalInput()) return;
     const sanitized = stripSystemInjectedContent(rawText, systemActionText) || lastHumanInputSnapshot;
     const now = Date.now();
     markHumanInputActivity();
@@ -2407,7 +2415,7 @@ import {
     offSceneNpcWeight: 5,
   };
   const PRESET_FORMAT_VERSION = '1.8.5'; // 预设格式版本号（全局共享，用于数据验证规则、管理属性规则等）
-  const SCRIPT_VERSION = 'V1.0.2'; // 脚本版本号
+  const SCRIPT_VERSION = 'V1.0.3'; // 脚本版本号
 
   // 比较版本号（简单比较，假设版本号格式为 "x.y.z"）
   const compareVersion = (v1, v2) => {
@@ -19551,8 +19559,9 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       setTimeout(() => recoverSwipeView(epoch), 500);
       return;
     }
-    if (state === 'none') {
-      // ST 在 await 所有 MESSAGE_SWIPED 监听并完成候选切换后才回到 none。未登记候选和空表也可能没有额外更新通知。
+    const mode = inspectDatabaseTableAccess(getCore().getDB(), getCore().ST?.getContext?.()).mode;
+    if (state === 'none' || mode === 'swipe-unconfirmed') {
+      // 等待结束只恢复界面。数据库留在旧候选时，界面和每次实际写入仍按归档保持只读。
       waitingForSwipeTable = false;
       renderInterface();
       return;
@@ -19606,8 +19615,8 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     _lastValidationCount: 0,
 
     handleUpdate: () => {
+      if (swipeTransitions > 0 || getHostSwipeState() === 'swiping') return;
       waitingForSwipeTable = false;
-      if (swipeTransitions > 0) return;
       // === 更新拦截逻辑（检查启用了 intercept 的规则） ===
       let newData: unknown = null;
       try {
@@ -19911,6 +19920,43 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   };
 
   const ACU_DATABASE_NEW_UI_MENU_SELECTOR = '#acu-v2-menu-item';
+  const currentDatabaseMode = () => inspectDatabaseTableAccess(getCore().getDB(), getCore().ST?.getContext?.()).mode;
+  let turnApi;
+  let logicalTurns: ReturnType<typeof installZeroLayerTurns> | undefined;
+  const usesLogicalInput = () => usesZeroLayerSend(Boolean(logicalTurns) && turnApi === getCore().getDB(), currentDatabaseMode);
+  const observeZeroLayerTurns = (api, mode) => {
+    if (api !== turnApi) {
+      logicalTurns?.dispose();
+      logicalTurns = undefined;
+      turnApi = api;
+      if (typeof api?.registerZeroLayerInputTransform === 'function' &&
+          typeof api.zeroLayer?.readHistory === 'function' && typeof api.zeroLayer?.subscribe === 'function') {
+        try {
+          logicalTurns = installZeroLayerTurns(api, raw => prepareZeroLayerDiceInput(raw,
+            text => extractMetaCheckResultBlocks(text).length > 0, () => shouldTriggerCrazyMode() ? generateCrazyRoll() : null),
+          (receipt, input) => {
+            const history = api.getTableHistoryContext?.();
+            const host = getCore().ST?.getContext?.();
+            if (api !== getCore().getDB() || !history || !host || history.chatId !== host.chatId ||
+                String(getCurrentContextFingerprint()) !== String(host.chatId) ||
+                (host.characterId ?? null) !== (history.characterId ?? null) ||
+                (host.groupId ?? null) !== (history.groupId ?? null)) return false;
+            return settleGachaFortuneForMessage(undefined, { receipt, input });
+          }, error => console.warn('[DICE]零层回合回读失败，未结算骰运', error), () => {
+            databaseWriteEpoch++;
+            invalidateComposerDiceScope();
+            effectRunControllers.forEach(controller => controller.cancel());
+          });
+        } catch (error) {
+          turnApi = undefined;
+          console.warn('[DICE]零层发送接口尚未就绪，稍后重试', error);
+        }
+      }
+    }
+    if (!logicalTurns) return;
+    if (mode !== 'zero-layer') { logicalTurns.reset(); return; }
+    try { logicalTurns.observe(); } catch (error) { console.warn('[DICE]零层回合尚未就绪', error); }
+  };
   const assertDatabaseTableWritable = (api: unknown): void => {
     getDatabaseWriteEpoch();
     activeSaveContext?.assertCurrent();
@@ -26214,12 +26260,12 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       cancel: (): number => {
         if (effectRunRetryTimer) clearTimeout(effectRunRetryTimer);
         effectRunRetryTimer = null;
-        const cancelled = pendingEffectRuns;
+        const cancelled = activeConfirmEffectRun ? [...pendingEffectRuns, activeConfirmEffectRun] : pendingEffectRuns;
         pendingEffectRuns = [];
         cancelled.forEach(run => setHistoryEffectStateByRun(run, {
           effectStatus: 'cancelled',
-          effectError: '聊天已切换，待执行效果已取消',
-          effectTrace: ['已取消：聊天切换'],
+          effectError: '聊天、候选回复或数据库分支已切换，待执行效果已取消',
+          effectTrace: ['已取消：检定环境已变化'],
         }));
         activeConfirmEffectRun = null;
         return cancelled.length;
@@ -27477,6 +27523,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         branchReasonText: pendingCtx.branchReasonText,
         effects: computedEffects,
         onConfirm: async () => {
+          if (activeConfirmEffectRun?.runId !== pendingCtx.runId) return;
           const confirmedRun: PendingEffectContext = {
             ...pendingCtx,
             effectOverrides: computedEffects,
@@ -28156,7 +28203,14 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
           namePatterns: { include: preset.effectsConfig.triggerPatterns },
         });
 
-      if (shouldTriggerEffects) {
+      const autoUpdateEnabled = preset.currentAttrAutoUpdate && preset.currentAttrAutoUpdate.enabled !== false;
+      const effectMode = shouldTriggerEffects || autoUpdateEnabled ? currentDatabaseMode() : 'ordinary';
+      if (effectMode !== 'ordinary') {
+        const notice = databaseReadOnlyMessage(effectMode) + ' 本次保留检定结果，已取消属性改动。';
+        setHistoryEffectState(checkHistory.length - 1, { effectStatus: 'cancelled', effectError: notice, effectTrace: [notice] });
+        window.toastr?.info(notice);
+      }
+      if (shouldTriggerEffects && effectMode === 'ordinary') {
         const historyIndex = checkHistory.length - 1;
         const runId = `effect_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         const effectContext = {
@@ -28237,7 +28291,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         }
       }
 
-      if (preset.currentAttrAutoUpdate && preset.currentAttrAutoUpdate.enabled !== false) {
+      if (autoUpdateEnabled && effectMode === 'ordinary') {
         const autoUpdate = preset.currentAttrAutoUpdate;
         const when = autoUpdate.when || 'always';
         const shouldApply =
@@ -41794,10 +41848,14 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
           const messageIndex = hostChat.length - 1;
           const history = await api.exportTableSnapshotsAtMessages([messageIndex]);
           const snapshot = history?.success === true && history.snapshots?.find(item => item.messageIndex === messageIndex);
-          if (!snapshot || countVerifiedRegexChanges(snapshot.data, changes) !== changes.length) {
+          if (!snapshot) {
             throw new Error(`V2 历史重新读取未确认正则结果：${history?.error || '目标单元格不一致'}`);
           }
-          assertRegexScopeUnchanged(current, snapshot.data, changes);
+          const replay = alignRegexReplaySheets(current, snapshot.data);
+          assertRegexScopeUnchanged(current, replay, changes);
+          if (countVerifiedRegexChanges(replay, changes) !== changes.length) {
+            throw new Error('V2 历史重新读取未确认正则结果：目标单元格不一致');
+          }
         };
         await applyRuntimeDataViaCrud(plan.data, plan.sheetKeys, { api, cellsOnly: true, verifyReplay });
         const refreshed = cloneRuntimeDataValue(readRuntimeTableData(api));
@@ -54483,6 +54541,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     let rawData;
     let isDataFromDatabase = false; // 标记数据是否来自数据库（需要检查自动替换）
     const tableMode = tableModeObserver.observe(getCore().getDB(), getCore().ST?.getContext?.());
+    observeZeroLayerTurns(getCore().getDB(), tableMode);
     if (tableMode !== 'ordinary') {
       // 旧的未提交草稿属于普通表，不能作为当前逻辑分支的可写缓存。
       cachedRawData = null;
@@ -54760,7 +54819,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
       html += `
                 <div class="acu-data-display ${shouldShowPanel ? 'visible' : ''} ${finalSavedHeight ? 'acu-manual-mode' : ''}" id="acu-data-area" style="${finalSavedHeight ? 'height:' + finalSavedHeight + 'px;' : ''}">
-                    ${tableMode === 'ordinary' ? '' : `<div class="acu-table-readonly-notice" role="status">${databaseReadOnlyMessage(tableMode)}${tableMode === 'unconfirmed' ? ' <button type="button" class="acu-table-mode-retry">重新检查</button>' : ''}</div>`}
+                    ${tableMode === 'ordinary' ? '' : `<div class="acu-table-readonly-notice" role="status">${databaseReadOnlyMessage(tableMode)}${tableMode !== 'zero-layer' ? ' <button type="button" class="acu-table-mode-retry">重新检查</button>' : ''}</div>`}
                     ${
                       isGlobalInteractionsActive
                         ? renderGlobalInteractionsPanel(rawData)
@@ -58415,6 +58474,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     lastFortuneDetail: string;
     lastFortuneAt: number;
     lastSettledMessageId: string;
+    settledZeroLayerTurns: string[];
     totalRewardedChecks: number;
     lastSettledCheckId: string;
   };
@@ -59121,6 +59181,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       lastFortuneDetail: '',
       lastFortuneAt: 0,
       lastSettledMessageId: '',
+      settledZeroLayerTurns: [],
       totalRewardedChecks: 0,
       lastSettledCheckId: '',
     },
@@ -59311,6 +59372,8 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         lastSettledMessageId: String(
           (rawRecord.inputStats as Record<string, unknown> | undefined)?.lastSettledMessageId || '',
         ).trim(),
+        settledZeroLayerTurns: Array.isArray(rawRecord.inputStats?.settledZeroLayerTurns)
+          ? rawRecord.inputStats.settledZeroLayerTurns.filter(id => typeof id === 'string') : [],
         totalRewardedChecks: Math.max(
           0,
           Number.parseInt(
@@ -59332,10 +59395,14 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     state.pity.rare +
     state.pity.legend;
 
-  const mergeLegacyGachaStateForLocalStorage = (localState: GachaState, legacyState: GachaState): GachaState =>
-    getGachaStateBalanceScore(legacyState) > getGachaStateBalanceScore(localState)
+  const mergeLegacyGachaStateForLocalStorage = (localState: GachaState, legacyState: GachaState): GachaState => {
+    const merged = getGachaStateBalanceScore(legacyState) > getGachaStateBalanceScore(localState)
       ? cloneGachaState(legacyState)
       : cloneGachaState(localState);
+    merged.inputStats.settledZeroLayerTurns = [...new Set([...localState.inputStats.settledZeroLayerTurns,
+      ...legacyState.inputStats.settledZeroLayerTurns])];
+    return merged;
+  };
 
   let gachaCatalogCache: GachaCatalogCache | null = null;
   let gachaCatalogLoadTask: GachaCatalogLoadTask | null = null;
@@ -63837,14 +63904,15 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     return `text:${countUnicodeCharacters(normalizedText)}:${normalizedText.slice(0, 80)}:${normalizedText.slice(-80)}`;
   };
 
-  const settleGachaFortuneForMessage = (messageId?: unknown) => {
+  const settleGachaFortuneForMessage = (messageId?: unknown, logical?: { receipt: string; input: string }) => {
     const state = touchGachaActivity(getGachaState(undefined, true));
-    if (!state) return;
+    if (!state) return false;
 
     const normalizedMessageId = normalizeGachaMessageId(messageId);
-    const humanInput = consumePendingHumanInputSnapshot() || getGachaChatMessageText(messageId);
-    const settlementKey = buildGachaSettlementKey(normalizedMessageId, humanInput);
-    if (settlementKey && state.inputStats.lastSettledMessageId === settlementKey) return;
+    if (logical && state.inputStats.settledZeroLayerTurns.includes(logical.receipt)) return true;
+    const humanInput = logical ? logical.input : consumePendingHumanInputSnapshot() || getGachaChatMessageText(messageId);
+    const settlementKey = logical ? '' : buildGachaSettlementKey(normalizedMessageId, humanInput);
+    if (settlementKey && state.inputStats.lastSettledMessageId === settlementKey) return true;
     const typedChars = countUnicodeCharacters(stripSystemInjectedContent(humanInput));
     const totalChars = state.inputStats.pendingCharCarry + typedChars;
     const charReward = Math.floor(totalChars / GACHA_CHARS_PER_FORTUNE);
@@ -63853,6 +63921,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     state.inputStats.totalTypedChars += typedChars;
     state.inputStats.pendingCharCarry = totalChars % GACHA_CHARS_PER_FORTUNE;
     if (settlementKey) state.inputStats.lastSettledMessageId = settlementKey;
+    if (logical) state.inputStats.settledZeroLayerTurns.push(logical.receipt);
     const totalReward = GACHA_MESSAGE_REWARD + charReward;
     state.wallet.fortune += totalReward;
     recordGachaFortuneGain(
@@ -63862,8 +63931,9 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       `发送 ${typedChars} 字，基础 ${GACHA_MESSAGE_REWARD}${charReward > 0 ? `，字数奖励 ${charReward}` : ''}`,
     );
 
-    if (!saveStoredGachaStateSnapshot(state)) return;
+    if (!saveStoredGachaStateSnapshot(state)) return false;
     refreshGachaVisualization();
+    return true;
   };
 
   const flushGachaHeartbeatProgress = (_persistProgress: boolean) => {
@@ -70172,6 +70242,8 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         source.removeListener(events.CHAT_CHANGED, window._acuBoundChatChangeHandler);
       }
       const invalidateTableView = (swiped: boolean) => {
+          logicalTurns?.reset();
+          invalidateComposerDiceScope();
           databaseWriteEpoch += 1;
           $('.acu-confirm-overlay').find('#confirm-cancel').trigger('click');
           for (const selector of ['.acu-system-confirm-cancel', '.acu-system-input-cancel', '.acu-gacha-confirm-cancel', '.acu-gacha-name-cancel']) {
@@ -70283,6 +70355,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       const api = getCore().getDB();
       if (api?.updateCell && api?.insertRow && api?.deleteRow && hasRuntimeTableReadApi(api)) {
         isInitialized = true;
+        observeZeroLayerTurns(api, currentDatabaseMode());
         console.log('[DICE]骰子系统初始化成功');
         console.info('[DICE]数据库 API 已就绪');
 
@@ -70433,7 +70506,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       };
 
       const applyCrazyModeToPrompt = (type: string, params: unknown, dryRun: boolean) => {
-        if (dryRun) return;
+        if (dryRun || usesLogicalInput()) return;
         const safeParams = params && typeof params === 'object' ? (params as Record<string, unknown>) : {};
         const quietPrompt = typeof safeParams.quiet_prompt === 'string' ? safeParams.quiet_prompt : '';
         const automaticTrigger = safeParams.automatic_trigger === true;
@@ -70494,6 +70567,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       };
 
       const triggerCrazyModeBeforeSend = () => {
+        if (usesLogicalInput()) return;
         const now = Date.now();
         if (now - lastCrazyPreSendAt < 300) return;
 
@@ -70700,7 +70774,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
           const options =
             args.length > 0 && args[0] && typeof args[0] === 'object' ? (args[0] as Record<string, unknown>) : null;
 
-          if (options) {
+          if (options && !usesLogicalInput()) {
             const quietPrompt = typeof options.quiet_prompt === 'string' ? options.quiet_prompt : '';
             const automaticTrigger = options.automatic_trigger === true;
             const alreadyApplied = options._acu_crazy_applied === true;
@@ -70759,6 +70833,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         ST.eventSource.on(evtName, hideOptionPanel);
         // [新增] 同时监听消息发送事件，应用投骰结果隐藏
         ST.eventSource.on(evtName, async messageId => {
+          if (usesLogicalInput()) return;
           // 同步注入疯狂模式到用户消息（确保在 GENERATION_AFTER_COMMANDS 之前完成）
           syncInjectCrazyToMessage(messageId);
 
@@ -70801,6 +70876,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         window.eventOn(evtName, hideOptionPanel);
         // [新增] 同时监听消息发送事件，应用投骰结果隐藏
         window.eventOn(evtName, async messageId => {
+          if (usesLogicalInput()) return;
           // 同步注入疯狂模式到用户消息（确保在 GENERATION_AFTER_COMMANDS 之前完成）
           syncInjectCrazyToMessage(messageId);
 
@@ -70873,6 +70949,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     $(window)
       .off('beforeunload.acu pagehide.acu')
       .on('beforeunload.acu pagehide.acu', () => {
+        logicalTurns?.dispose();
         tableModeObserver.dispose();
         try {
           void flushGachaHeartbeatProgress(true);
@@ -70884,8 +70961,6 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
             clearInterval(gachaShopUiRefreshTimer);
             gachaShopUiRefreshTimer = null;
           }
-          // 取消所有挂起的异步请求
-          abortAllPendingRequests();
           const timer = (window as Record<string, unknown>).__acuEffectRunCleanerTimer;
           if (typeof timer === 'number') {
             window.clearInterval(timer);

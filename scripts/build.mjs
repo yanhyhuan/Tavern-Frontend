@@ -7,7 +7,7 @@ import webpack from 'webpack';
 import { getBuildInputHash } from './build-inputs.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const version = 'V1.0.2';
+const version = 'V1.0.3';
 const scopeNames = [
   'window', 'self', 'globalThis', 'console', 'SillyTavern', '_', 'toastr',
   'getCharData', 'getChatMessages', 'setChatMessages', 'getLastMessageId',
@@ -20,7 +20,7 @@ process.chdir(root);
 process.env.BUILD_TYPE = 'stable';
 const inputHash = await getBuildInputHash(root);
 const manifest = JSON.parse(await readFile(path.join(root, 'manifest.json'), 'utf8'));
-if (manifest.version !== '1.0.2' || manifest.dice_patch_version !== version) {
+if (manifest.version !== '1.0.3' || manifest.dice_patch_version !== version) {
   throw new Error('扩展 manifest 与固定构建版本不一致');
 }
 

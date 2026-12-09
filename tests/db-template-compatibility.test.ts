@@ -10,12 +10,13 @@ import { reconcileChatTemplate_ACU } from '../../src/service/template/chat-templ
 import { parseDDLTableName } from '../../src/shared/ddl-utils';
 import { detectPhysicalTableNameCollisions_ACU, resolvePhysicalTableName_ACU } from '../../src/shared/sheet-identity';
 import * as databaseSheetIdentity from '../../src/shared/sheet-identity';
+import { buildDefaultTableTemplateObject_ACU } from '../../src/shared/table-defaults/index.js';
 
 // Place this test in the database's tests/integration directory. The frontend
 // directory is explicit so the test can be run from any pair of checkouts.
 const frontendRoot = process.env.DICE_FRONTEND_ROOT || resolve(process.cwd(), '../Tavern-Frontend');
 const frontendUrl = pathToFileURL(join(frontendRoot, 'src/骰子系统/table-template-requirements.ts')).href;
-const { buildTableTemplateAppendRepairPlan, createBuiltinTableTemplateRequirementPreset, resolveDatabase136PhysicalName, matchesImportedTemplate } = await import(/* @vite-ignore */ frontendUrl);
+const { buildTableTemplateAppendRepairPlan, createBuiltinTableTemplateRequirementPreset, inspectTableTemplateWithPreset, resolveDatabase136PhysicalName, matchesImportedTemplate } = await import(/* @vite-ignore */ frontendUrl);
 const legacyRaw = readFileSync(join(frontendRoot, 'tests/fixtures/legacy-dice-template.json'), 'utf8');
 const variants = [
   { name: '数据库默认', raw: readFileSync(join(frontendRoot, 'assets/templates/database-default-1.3.6.json'), 'utf8'), kind: 'database-default' },
@@ -23,7 +24,13 @@ const variants = [
   { name: '旧版回归夹具', raw: legacyRaw, kind: 'v4.5' },
 ];
 
-describe('骰子模板新增表与数据库 1.3.6 导入契约', () => {
+describe('骰子模板与当前数据库的默认八表及导入契约', () => {
+  it('数据库实际组装的默认模板通过前端八表检查，且无需修复', () => {
+    const current = buildDefaultTableTemplateObject_ACU();
+    const preset = createBuiltinTableTemplateRequirementPreset(variants[0].raw);
+    expect(inspectTableTemplateWithPreset(current, preset).issues).toEqual([]);
+    expect(buildTableTemplateAppendRepairPlan(current, preset)).toMatchObject({ changed: false, actions: [], manualIssues: [] });
+  });
   const prepareStableKeys = (databaseSheetIdentity as Record<string, any>).prepareStableSheetIdentities_ACU;
   it.skipIf(typeof prepareStableKeys !== 'function')('回读接受真实数据库对默认 8 表和 v4.5 的稳定编号，能识别之后的内容编辑', () => {
     for (const variant of variants.slice(0, 2)) {

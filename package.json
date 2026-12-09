@@ -1,8 +1,8 @@
 {
   "scripts": {
     "test": "node --test tests/*.test.cjs tests/extension-bridge.test.mjs",
-    "lint": "eslint src/骰子系统/crud-write-guard.ts src/骰子系统/host-persistence-verifier.ts src/骰子系统/database-table-access.ts src/骰子系统/table-template-requirements.ts src/骰子系统/database-default-presets.ts src/骰子系统/chat-attributes.ts",
-    "typecheck:compat": "tsc --noEmit --target ES2022 --module ESNext --moduleResolution bundler --strict --skipLibCheck src/骰子系统/crud-write-guard.ts src/骰子系统/host-persistence-verifier.ts src/骰子系统/database-table-access.ts src/骰子系统/table-template-requirements.ts src/骰子系统/database-default-presets.ts src/骰子系统/chat-attributes.ts",
+    "lint": "eslint src/骰子系统/crud-write-guard.ts src/骰子系统/host-persistence-verifier.ts src/骰子系统/database-table-access.ts src/骰子系统/zero-layer-turns.ts src/骰子系统/table-template-requirements.ts src/骰子系统/database-default-presets.ts src/骰子系统/chat-attributes.ts",
+    "typecheck:compat": "tsc --noEmit --target ES2022 --module ESNext --moduleResolution bundler --strict --skipLibCheck src/骰子系统/crud-write-guard.ts src/骰子系统/host-persistence-verifier.ts src/骰子系统/database-table-access.ts src/骰子系统/zero-layer-turns.ts src/骰子系统/table-template-requirements.ts src/骰子系统/database-default-presets.ts src/骰子系统/chat-attributes.ts",
     "package": "node scripts/package.mjs",
     "build": "node scripts/build.mjs"
   },
@@ -112,7 +112,7 @@
     ]
   },
   "name": "tavern-frontend",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "type": "module",
   "description": "数据库 骰子系统：基于 my-tavern-scripts v6.32 的酒馆扩展",

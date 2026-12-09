@@ -1,5 +1,5 @@
 (async () => {
-  const version = 'V1.0.2';
+  const version = 'V1.0.3';
   const stateKey = Symbol.for('acu.dice.compat.extension');
   const host = window.top;
   const message = (type, text) => {
